@@ -12,8 +12,12 @@ jobs:
           submodules: recursive
       - name: Archive
         run: |
+          set +e
           xcodebuild archive -archivePath archive -scheme LiveContainer -project LiveContainer.xcodeproj \
-            -sdk iphoneos -arch arm64 -configuration Release | xcpretty && exit ${PIPESTATUS[0]}
+            -sdk iphoneos -arch arm64 -configuration Release > build.log 2>&1
+          status=$?
+          grep -E "error:|warning: .*(LCDevBus|DevBus)" build.log | sort -u | head -100
+          exit $status
       - name: IPA
         run: |
           mv archive.xcarchive/Products/Applications Payload
