@@ -1,0 +1,26 @@
+name: Dev build
+on:
+  workflow_dispatch:
+  push:
+    branches: [devbus]
+jobs:
+  build:
+    runs-on: macos-26
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          submodules: recursive
+      - name: Archive
+        run: |
+          xcodebuild archive -archivePath archive -scheme LiveContainer -project LiveContainer.xcodeproj \
+            -sdk iphoneos -arch arm64 -configuration Release | xcpretty && exit ${PIPESTATUS[0]}
+      - name: IPA
+        run: |
+          mv archive.xcarchive/Products/Applications Payload
+          mkdir tmp
+          mv Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework tmp/
+          zip -qr LiveContainerDev.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainerDev.ipa
+          path: LiveContainerDev.ipa
