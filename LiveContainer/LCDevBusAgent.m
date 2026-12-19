@@ -232,6 +232,8 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     return nil;
 }
 
+static BOOL DBEnableAXAutomation(void);
+
 #pragma mark - extension registry
 
 @interface DBExtOp : NSObject
@@ -398,6 +400,7 @@ static NSArray *DBExtNames(void) {
         for (void (^h)(NSString *) in hooks) {
             @try { h(role); } @catch (NSException *e) { [self log:[NSString stringWithFormat:@"start hook: %@", e]]; }
         }
+        DBEnableAXAutomation();  // accessibility trees are built lazily: turn automation on before the first ui.find
         // after the hooks (so extension ops exist) and once UIKit is up
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), self->_q, ^{ [self runAutostart]; });
     });
@@ -461,12 +464,14 @@ static NSArray *DBExtNames(void) {
                         next = nil;
                         return reply(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"step %lu (%@) failed: %@", (unsigned long)i, st[@"op"], m[@"error"]], @"results": results});
                     }
-                    if (next) next(i + 1);
+                    void (^n)(NSUInteger) = next;  // strong local: `next` may be cleared while the block runs
+                    if (n) n(i + 1);
                 });
             }];
         });
     };
-    next(0);
+    void (^first)(NSUInteger) = next;
+    first(0);
 }
 
 /// Per-app satellite scripts: <group>/devbus/apps/<bundle>.json = {"steps": [...]} runs in that app's process at start
