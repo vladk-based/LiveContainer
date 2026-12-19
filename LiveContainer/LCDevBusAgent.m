@@ -652,7 +652,7 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
 
 - (NSArray *)opList {
     NSMutableArray *ops = [@[@"ping", @"info", @"fs.ls", @"fs.stat", @"fs.rm", @"fs.mkdir", @"fs.mv", @"fs.read", @"fs.write",
-                            @"get", @"put", @"defaults.get", @"defaults.set", @"defaults.del", @"defaults.dump", @"pb.get", @"pb.set",
+                            @"get", @"put", @"config.reload", @"defaults.get", @"defaults.set", @"defaults.del", @"defaults.dump", @"pb.get", @"pb.set",
                             @"url.open", @"objc.kvc", @"objc.call", @"objc.classes", @"objc.methods", @"ui.tree", @"ui.screenshot",
                             @"ui.tap", @"ui.type", @"ui.touch", @"ui.drag", @"dlopen", @"log.backlog", @"keepalive", @"probe",
                             @"proc.exit", @"proc.ui", @"proc.launch", @"proc.crash"] mutableCopy];
@@ -740,6 +740,17 @@ static NSDictionary *DBErr(NSString *fmt, ...) {
         reply(@{@"pong": @YES, @"role": _role, @"sid": _sid});
     } else if ([op isEqualToString:@"info"]) {
         reply([self info]);
+    } else if ([op isEqualToString:@"config.reload"]) {
+        // Re-read devbus.json; if the endpoint list changed, reconnect (to the first endpoint) after replying.
+        NSArray *old = _endpoints;
+        [self loadConfig];
+        BOOL changed = ![old isEqualToArray:_endpoints];
+        reply(@{@"endpoints": _endpoints ?: @[], @"reconnecting": @(changed)});
+        if (changed) {
+            _epIndex = 0;
+            NSUInteger gen = _gen;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), _q, ^{ [self failed:gen]; });
+        }
     } else if ([op isEqualToString:@"log.backlog"]) {
         reply(@{@"lines": [_ring copy]});
     } else if ([op isEqualToString:@"fs.ls"]) {
