@@ -1,6 +1,7 @@
 #import "FoundationPrivate.h"
 #import "LCMachOUtils.h"
 #import "LCSharedUtils.h"
+#import "LCDevBusAgent.h"
 #import "UIKitPrivate.h"
 #import "utils.h"
 
@@ -881,6 +882,7 @@ int LiveContainerMain(int argc, char *argv[]) {
         });
 
     }
+    LCDevBusStart(isLiveProcess ? @"liveprocess" : ((selectedApp || isSideStore) ? @"guest" : @"host"), selectedApp);
     NSSetUncaughtExceptionHandler(&exceptionHandler);
     if (selectedApp || isSideStore) {
         [lcUserDefaults removeObjectForKey:@"selected"];
