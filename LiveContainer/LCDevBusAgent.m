@@ -588,7 +588,7 @@ static NSString *DBRect(CGRect r) {
 - (NSString *)resolve:(NSString *)p {
     if (![p isKindOfClass:NSString.class]) return nil;
     NSDictionary *roots = @{@"@docs": self.docs, @"@group": self.groupDir ?: @"/nonexistent", @"@bundle": NSBundle.mainBundle.bundlePath,
-                            @"@lc": NSBundle.lcMainBundle.bundlePath ?: @"", @"@tmp": NSTemporaryDirectory()};
+                            @"@lc": NSUserDefaults.lcMainBundle.bundlePath ?: @"", @"@tmp": NSTemporaryDirectory()};
     for (NSString *k in roots) {
         if ([p isEqualToString:k] || [p hasPrefix:[k stringByAppendingString:@"/"]]) return [roots[k] stringByAppendingString:[p substringFromIndex:k.length]];
     }
@@ -759,7 +759,7 @@ static NSDictionary *DBErr(NSString *fmt, ...) {
     NSProcessInfo *pi = NSProcessInfo.processInfo;
     return @{@"role": _role, @"sid": _sid, @"pid": @(getpid()), @"app": _app ?: NSNull.null,
              @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"", @"bundlePath": NSBundle.mainBundle.bundlePath ?: @"",
-             @"lcBundlePath": NSBundle.lcMainBundle.bundlePath ?: @"", @"exe": NSBundle.mainBundle.executablePath ?: @"",
+             @"lcBundlePath": NSUserDefaults.lcMainBundle.bundlePath ?: @"", @"exe": NSBundle.mainBundle.executablePath ?: @"",
              @"home": @(getenv("HOME") ?: ""), @"lcHome": @(getenv("LC_HOME_PATH") ?: ""), @"docs": self.docs,
              @"group": self.groupDir ?: NSNull.null, @"tmp": NSTemporaryDirectory(), @"os": pi.operatingSystemVersionString,
              @"footprintMB": @(footprint / 1048576.0), @"uptime": @(pi.systemUptime), @"endpoint": _connectedURL ?: NSNull.null,
