@@ -19,8 +19,8 @@ jobs:
           mv archive.xcarchive/Products/Applications Payload
           mkdir tmp
           mv Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework tmp/
-          zip -qr LiveContainerDev.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
+          zip -qr LCDev.ipa Payload -x "._*" -x ".DS_Store" -x "__MACOSX"
       - uses: actions/upload-artifact@v4
         with:
-          name: LiveContainerDev.ipa
-          path: LiveContainerDev.ipa
+          name: LCDev.ipa
+          path: LCDev.ipa
