@@ -101,6 +101,7 @@ final class LCDevBus: NSObject {
             if error != nil { c.cancel(); return }
             if let data, let meta = ctx?.protocolMetadata(definition: NWProtocolWebSocket.definition) as? NWProtocolWebSocket.Metadata {
                 DispatchQueue.main.async {
+                    if meta.opcode == .binary && self.incoming == nil { self.log("binary \(data.count)b with no open put") }
                     switch meta.opcode {
                     case .text: self.handle(String(decoding: data, as: UTF8.self))
                     case .binary: self.chunk(data)
@@ -111,6 +112,8 @@ final class LCDevBus: NSObject {
             self.receive(c)
         }
     }
+
+    private func log(_ msg: String) { send(["ev": "log", "msg": msg]) }
 
     private func send(_ obj: [String: Any]) {
         guard let c = conn, c.state == .ready, let data = try? JSONSerialization.data(withJSONObject: obj) else { return }
@@ -173,10 +176,11 @@ final class LCDevBus: NSObject {
 
     private func beginPut(id: Any, name: String, size: Int, install: Bool) {
         let inbox = LCPath.docPath.appendingPathComponent("Inbox")
-        try? FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true)
+        do { try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true) } catch { log("mkdir: \(error)") }
+        log("put \(name) \(size)b -> \(inbox.path)")
         let url = inbox.appendingPathComponent((name as NSString).lastPathComponent)
         FileManager.default.createFile(atPath: url.path, contents: nil)
-        incoming = try? FileHandle(forWritingTo: url)
+        do { incoming = try FileHandle(forWritingTo: url) } catch { log("open: \(error)") }
         incomingURL = url
         incomingLeft = size
         incomingId = id
@@ -195,6 +199,7 @@ final class LCDevBus: NSObject {
         try? incoming?.close()
         incoming = nil
         guard let url = incomingURL else { return }
+        log("put done \(url.path) install=\(incomingInstall)")
         send(["id": incomingId, "ok": true, "path": url.path])
         if incomingInstall, let u = lcURL("install", ["url": url.absoluteString]) {
             armAutoReplace()
