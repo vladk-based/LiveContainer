@@ -232,9 +232,57 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     return nil;
 }
 
+#pragma mark - extension registry
+
+@interface DBExtOp : NSObject
+@property(copy) LCDevBusOpHandler handler;
+@property BOOL onMain;
+@end
+@implementation DBExtOp
+@end
+
+static NSMutableDictionary<NSString *, DBExtOp *> *gExtOps;
+static NSMutableArray *gStartHooks;
+static NSMutableDictionary *gStatus;
+static NSObject *gExtLock;
+
+static void DBExtInit(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        gExtOps = [NSMutableDictionary new];
+        gStartHooks = [NSMutableArray new];
+        gStatus = [NSMutableDictionary new];
+        gExtLock = [NSObject new];
+    });
+}
+
+void LCDevBusRegisterOps(NSArray<NSString *> *ops, BOOL main, LCDevBusOpHandler handler) {
+    DBExtInit();
+    DBExtOp *e = [DBExtOp new];
+    e.handler = handler;
+    e.onMain = main;
+    @synchronized (gExtLock) { for (NSString *op in ops) gExtOps[op] = e; }
+}
+
+static DBExtOp *DBExtFor(NSString *op) {
+    DBExtInit();
+    @synchronized (gExtLock) { return gExtOps[op]; }
+}
+
+static NSArray *DBExtNames(void) {
+    DBExtInit();
+    @synchronized (gExtLock) { return gExtOps.allKeys; }
+}
+
 #pragma mark - agent
 
 @interface LCDevBusAgent : NSObject
++ (instancetype)shared;
+- (void)log:(NSString *)msg;
+- (void)sendJSON:(NSDictionary *)obj;
+- (void)wakeAsync:(NSString *)why;
+- (void)statusChanged;
+@property(readonly) NSString *role;
 @end
 
 @implementation LCDevBusAgent {
@@ -265,7 +313,14 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     // keepalive (main thread)
     id<DBAudioPlayer> _player;
     BOOL _keepalive;
+    // idempotency: results of requests that carried "idem", replayed instead of re-run (on _q)
+    NSMutableDictionary<NSString *, NSDictionary *> *_idemDone;
+    NSMutableArray<NSString *> *_idemOrder;
+    NSMutableDictionary<NSString *, NSMutableArray<DBReply> *> *_idemRunning;
+    BOOL _statusPending;
 }
+
+- (NSString *)role { return _role; }
 
 + (instancetype)shared {
     static LCDevBusAgent *a;
@@ -331,7 +386,131 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     if (keep) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self setKeepalive:YES]; });
     }
+    _idemDone = [NSMutableDictionary new];
+    _idemOrder = [NSMutableArray new];
+    _idemRunning = [NSMutableDictionary new];
+    [self loadIdem];
     dispatch_async(_q, ^{ [self connect]; });
+    DBExtInit();
+    NSArray *hooks;
+    @synchronized (gExtLock) { hooks = [gStartHooks copy]; }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        for (void (^h)(NSString *) in hooks) {
+            @try { h(role); } @catch (NSException *e) { [self log:[NSString stringWithFormat:@"start hook: %@", e]]; }
+        }
+        // after the hooks (so extension ops exist) and once UIKit is up
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), self->_q, ^{ [self runAutostart]; });
+    });
+}
+
+#pragma mark idempotency (on _q)
+
+- (NSString *)idemPath {
+    NSString *g = self.groupDir;
+    return g ? [g stringByAppendingPathComponent:[NSString stringWithFormat:@"devbus/idem-%@.json", _role]] : nil;
+}
+
+- (void)loadIdem {
+    NSString *p = self.idemPath;
+    NSDictionary *d = p ? [NSJSONSerialization JSONObjectWithData:[NSData dataWithContentsOfFile:p] ?: NSData.data options:0 error:nil] : nil;
+    if (![d isKindOfClass:NSDictionary.class]) return;
+    for (NSString *k in d[@"order"]) if ([d[@"done"][k] isKindOfClass:NSDictionary.class]) { _idemDone[k] = d[@"done"][k]; [_idemOrder addObject:k]; }
+}
+
+- (void)rememberIdem:(NSString *)key reply:(NSDictionary *)r {
+    // Keep small replies only (no blobs); 64 most recent; persisted so a relaunched process does not re-run a delivered job.
+    NSMutableDictionary *m = [r mutableCopy];
+    [m removeObjectForKey:@"id"];
+    NSData *probe = [NSJSONSerialization dataWithJSONObject:DBJSONSafe(m, 0) options:0 error:nil];
+    if (probe.length > 16384) m = [@{@"ok": r[@"ok"] ?: @YES, @"truncated": @YES} mutableCopy];
+    _idemDone[key] = m;
+    [_idemOrder removeObject:key];
+    [_idemOrder addObject:key];
+    while (_idemOrder.count > 64) { [_idemDone removeObjectForKey:_idemOrder.firstObject]; [_idemOrder removeObjectAtIndex:0]; }
+    NSString *p = self.idemPath;
+    if (!p) return;
+    [NSFileManager.defaultManager createDirectoryAtPath:p.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *d = [NSJSONSerialization dataWithJSONObject:DBJSONSafe(@{@"order": _idemOrder, @"done": _idemDone}, 0) options:0 error:nil];
+    [d writeToFile:p atomically:YES];
+}
+
+#pragma mark seq / autostart scripts (on _q)
+
+/// Runs ops in order inside this process (no round trip per step). A step: {op, ...args, delay?: seconds before it}.
+- (void)runSteps:(NSArray *)steps stopOnError:(BOOL)stop reply:(DBReply)reply {
+    if (![steps isKindOfClass:NSArray.class]) return reply(DBErr(@"need steps: [{op, ...}]"));
+    NSSet *blobOps = [NSSet setWithArray:@[@"get", @"put", @"ui.screenshot", @"seq"]];
+    NSMutableArray *results = [NSMutableArray new];
+    __block void (^next)(NSUInteger);
+    next = ^(NSUInteger i) {
+        if (i >= steps.count) { next = nil; return reply(@{@"results": results, @"ok": @YES}); }
+        NSDictionary *st = steps[i];
+        if (![st isKindOfClass:NSDictionary.class] || ![st[@"op"] isKindOfClass:NSString.class] || [blobOps containsObject:st[@"op"]]) {
+            next = nil;
+            return reply(DBErr(@"step %lu: need an op (not get/put/ui.screenshot/seq)", (unsigned long)i));
+        }
+        double delay = [st[@"delay"] doubleValue];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), self->_q, ^{
+            [self dispatch:st reply:^(NSDictionary *r) {
+                dispatch_async(self->_q, ^{
+                    NSMutableDictionary *m = [r ?: @{} mutableCopy];
+                    m[@"op"] = st[@"op"];
+                    if (!m[@"ok"]) m[@"ok"] = @YES;
+                    [results addObject:m];
+                    if (stop && ![m[@"ok"] boolValue]) {
+                        next = nil;
+                        return reply(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"step %lu (%@) failed: %@", (unsigned long)i, st[@"op"], m[@"error"]], @"results": results});
+                    }
+                    if (next) next(i + 1);
+                });
+            }];
+        });
+    };
+    next(0);
+}
+
+/// Per-app satellite scripts: <group>/devbus/apps/<bundle>.json = {"steps": [...]} runs in that app's process at start
+/// (bundle = the guest's bundle id; "host" for the LC UI). E.g. turn on network logging every time an app launches.
+- (void)runAutostart {
+    NSString *key = [_role isEqualToString:@"host"] ? @"host" : (_app ?: NSBundle.mainBundle.bundleIdentifier ?: @"");
+    NSString *p = [self.groupDir stringByAppendingPathComponent:[NSString stringWithFormat:@"devbus/apps/%@.json", key]];
+    NSData *data = p ? [NSData dataWithContentsOfFile:p] : nil;
+    if (!data) return;
+    NSDictionary *j = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![j isKindOfClass:NSDictionary.class]) { [self log:[NSString stringWithFormat:@"autostart %@: bad JSON", key]]; return; }
+    [self log:[NSString stringWithFormat:@"autostart %@: %lu steps", key, (unsigned long)[j[@"steps"] count]]];
+    [self runSteps:j[@"steps"] stopOnError:NO reply:^(NSDictionary *r) {
+        NSData *out = [NSJSONSerialization dataWithJSONObject:DBJSONSafe(r, 0) options:0 error:nil];
+        NSString *s = [[NSString alloc] initWithData:out ?: NSData.data encoding:NSUTF8StringEncoding] ?: @"";
+        [self log:[NSString stringWithFormat:@"autostart %@ done: %@", key, s.length > 2000 ? [s substringToIndex:2000] : s]];
+    }];
+}
+
+#pragma mark extension glue
+
+- (void)wakeAsync:(NSString *)why {
+    if (!_q) return;
+    dispatch_async(_q, ^{ [self wake:why]; });
+}
+
+- (void)statusChanged {
+    if (!_q) return;
+    dispatch_async(_q, ^{
+        if (self->_statusPending) return;
+        self->_statusPending = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), self->_q, ^{
+            self->_statusPending = NO;
+            if (self->_ready) [self sendJSON:@{@"ev": @"status", @"status": [self status]}];
+        });
+    });
+}
+
+- (NSDictionary *)status {
+    NSMutableDictionary *s;
+    @synchronized (gExtLock) { s = [gStatus mutableCopy]; }
+    s[@"keepalive"] = @(_keepalive);
+    s[@"uptime"] = @((long)NSProcessInfo.processInfo.systemUptime);
+    return s;
 }
 
 - (NSString *)docs {
@@ -564,6 +743,8 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
             delay = 0.1;
         }
     }
+    // jitter (±25%) so the host and every guest do not reconnect in lockstep after a hub restart
+    delay *= 0.75 + (arc4random_uniform(1000) / 2000.0);
     [self reconnectAfter:delay];
 }
 
@@ -655,8 +836,10 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
                             @"get", @"put", @"config.reload", @"defaults.get", @"defaults.set", @"defaults.del", @"defaults.dump", @"pb.get", @"pb.set",
                             @"url.open", @"objc.kvc", @"objc.call", @"objc.classes", @"objc.methods", @"ui.tree", @"ui.screenshot",
                             @"ui.tap", @"ui.type", @"ui.touch", @"ui.drag", @"dlopen", @"log.backlog", @"keepalive", @"probe",
-                            @"proc.exit", @"proc.ui", @"proc.launch", @"proc.crash"] mutableCopy];
+                            @"proc.exit", @"proc.ui", @"proc.launch", @"proc.crash",
+                            @"ui.find", @"ui.elements", @"ui.tapq", @"ui.wait", @"seq"] mutableCopy];
     [ops addObjectsFromArray:_hostOps.allKeys];
+    [ops addObjectsFromArray:DBExtNames()];
     return ops;
 }
 
@@ -665,7 +848,7 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
                                 @"device": _device ?: @"", @"bundle": NSBundle.mainBundle.bundleIdentifier ?: @"",
                                 @"name": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"",
                                 @"scheme": NSUserDefaults.lcAppUrlScheme ?: @"", @"ops": [self opList],
-                                @"keepalive": @(_keepalive)} mutableCopy];
+                                @"keepalive": @(_keepalive), @"status": [self status]} mutableCopy];
     if (_app) h[@"app"] = _app;
     if (_lastApps) h[@"apps"] = _lastApps;
     NSArray *crashes = [self takeCrashReports];
@@ -692,16 +875,56 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     NSDictionary *d = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
     if (![d isKindOfClass:NSDictionary.class] || ![d[@"op"] isKindOfClass:NSString.class]) return;
     id rid = d[@"id"] ?: NSNull.null;
+    NSString *idem = [d[@"idem"] isKindOfClass:NSString.class] ? d[@"idem"] : nil;
+    if (idem) {
+        // Same job delivered again (hub retry after a reconnect): replay the stored result, or join the running one.
+        NSDictionary *done = _idemDone[idem];
+        if (done) {
+            NSMutableDictionary *m = [done mutableCopy];
+            m[@"id"] = rid;
+            m[@"replayed"] = @YES;
+            [self sendJSON:m];
+            return;
+        }
+        NSMutableArray *waiting = _idemRunning[idem];
+        if (waiting) {
+            [waiting addObject:^(NSDictionary *r) { NSMutableDictionary *m = [r mutableCopy]; m[@"id"] = rid; m[@"replayed"] = @YES; [self sendJSON:m]; }];
+            return;
+        }
+        _idemRunning[idem] = [NSMutableArray new];
+    }
+    __block BOOL replied = NO;
     DBReply reply = ^(NSDictionary *r) {
         NSMutableDictionary *m = [r ?: @{} mutableCopy];
         m[@"id"] = rid;
         if (!m[@"ok"]) m[@"ok"] = @YES;
         [self sendJSON:m];
+        if (idem) dispatch_async(self->_q, ^{
+            if (replied) return;
+            replied = YES;
+            [self rememberIdem:idem reply:m];
+            for (DBReply w in self->_idemRunning[idem]) w(m);
+            [self->_idemRunning removeObjectForKey:idem];
+        });
     };
+    [self dispatch:d reply:reply];
+}
+
+/// Routes one request to its handler (host op, extension op, main-thread op or agent-queue op). Call on _q.
+- (void)dispatch:(NSDictionary *)d reply:(DBReply)reply {
     NSString *op = d[@"op"];
     DBHostHandler host = _hostOps[op];
     if (host) {
         dispatch_async(dispatch_get_main_queue(), ^{ host(d, reply); });
+        return;
+    }
+    DBExtOp *ext = DBExtFor(op);
+    if (ext) {
+        void (^go)(void) = ^{
+            @try { ext.handler(d, reply); }
+            @catch (NSException *e) { reply(@{@"ok": @NO, @"error": [NSString stringWithFormat:@"%@: %@", e.name, e.reason]}); }
+        };
+        if (ext.onMain) dispatch_async(dispatch_get_main_queue(), go); else go();
         return;
     }
     static NSSet *mainOps;
@@ -709,7 +932,7 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     dispatch_once(&once, ^{
         mainOps = [NSSet setWithArray:@[@"pb.get", @"pb.set", @"url.open", @"objc.kvc", @"objc.call", @"ui.tree", @"ui.screenshot",
                                         @"ui.tap", @"ui.type", @"ui.touch", @"ui.drag", @"keepalive", @"proc.exit", @"proc.ui",
-                                        @"proc.launch", @"proc.crash"]];
+                                        @"proc.launch", @"proc.crash", @"ui.find", @"ui.elements", @"ui.tapq", @"ui.wait"]];
     });
     void (^run)(void) = ^{
         @try {
@@ -738,6 +961,8 @@ static NSDictionary *DBErr(NSString *fmt, ...) {
 
     if ([op isEqualToString:@"ping"]) {
         reply(@{@"pong": @YES, @"role": _role, @"sid": _sid});
+    } else if ([op isEqualToString:@"seq"]) {
+        [self runSteps:a[@"steps"] stopOnError:a[@"stop_on_error"] ? [a[@"stop_on_error"] boolValue] : YES reply:reply];
     } else if ([op isEqualToString:@"info"]) {
         reply([self info]);
     } else if ([op isEqualToString:@"config.reload"]) {
@@ -1232,6 +1457,150 @@ static id DBReturnValue(NSInvocation *inv, const char *type) {
     return nil;
 }
 
+#pragma mark semantic elements (XCUITest-style queries, main thread)
+
+/// KIF's trick: turn on accessibility automation so SwiftUI/UIKit build their accessibility trees without VoiceOver.
+static BOOL DBEnableAXAutomation(void) {
+    static BOOL on;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW);
+        void (*set)(int) = h ? (void (*)(int))dlsym(h, "_AXSSetAutomationEnabled") : NULL;
+        int (*get)(void) = h ? (int (*)(void))dlsym(h, "_AXSAutomationEnabled") : NULL;
+        if (set) set(1);
+        on = get ? get() != 0 : NO;
+    });
+    return on;
+}
+
+static NSArray *DBTraitNames(UIAccessibilityTraits t) {
+    NSMutableArray *o = [NSMutableArray new];
+    struct { UIAccessibilityTraits bit; const char *name; } map[] = {
+        {UIAccessibilityTraitButton, "button"}, {UIAccessibilityTraitLink, "link"}, {UIAccessibilityTraitHeader, "header"},
+        {UIAccessibilityTraitSearchField, "search"}, {UIAccessibilityTraitImage, "image"}, {UIAccessibilityTraitSelected, "selected"},
+        {UIAccessibilityTraitStaticText, "text"}, {UIAccessibilityTraitNotEnabled, "disabled"}, {UIAccessibilityTraitAdjustable, "adjustable"},
+        {UIAccessibilityTraitKeyboardKey, "key"}, {UIAccessibilityTraitTabBar, "tabbar"}, {UIAccessibilityTraitToggleButton, "toggle"}};
+    for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (t & map[i].bit) [o addObject:@(map[i].name)];
+    return o;
+}
+
+static NSString *DBStr(id el, SEL s) {
+    if (![el respondsToSelector:s]) return nil;
+    id v = ((id (*)(id, SEL))objc_msgSend)(el, s);
+    if ([v isKindOfClass:NSAttributedString.class]) v = [v string];
+    return [v isKindOfClass:NSString.class] && [v length] ? v : nil;
+}
+
+/// Accessibility children of any container: accessibilityElements, else the informal count/index protocol.
+static NSArray *DBAXChildren(id c) {
+    NSArray *els = nil;
+    @try {
+        els = [c accessibilityElements];
+        if (!els.count && [c respondsToSelector:@selector(accessibilityElementCount)]) {
+            NSInteger n = [c accessibilityElementCount];
+            if (n > 0 && n != NSNotFound && n < 2000) {
+                NSMutableArray *m = [NSMutableArray new];
+                for (NSInteger i = 0; i < n; i++) { id e = [c accessibilityElementAtIndex:i]; if (e) [m addObject:e]; }
+                els = m;
+            }
+        }
+    } @catch (NSException *e) { els = nil; }
+    return els;
+}
+
+- (NSDictionary *)describe:(id)el screen:(CGRect)screen {
+    NSMutableDictionary *d = [NSMutableDictionary new];
+    d[@"c"] = NSStringFromClass([el class]);
+    CGRect f = CGRectNull;
+    if ([el isKindOfClass:UIView.class]) {
+        UIView *v = el;
+        if (!v.window) return nil;
+        f = [v convertRect:v.bounds toCoordinateSpace:v.window.screen.coordinateSpace ?: UIScreen.mainScreen.coordinateSpace];
+    } else if ([el respondsToSelector:@selector(accessibilityFrame)]) {
+        f = [el accessibilityFrame];
+    }
+    if (CGRectIsNull(f) || CGRectIsEmpty(f)) return nil;
+    CGRect vis = CGRectIntersection(f, screen);
+    if (CGRectIsEmpty(vis)) d[@"offscreen"] = @YES;
+    d[@"f"] = DBRect(f);
+    CGPoint c = CGPointMake(CGRectGetMidX(CGRectIsEmpty(vis) ? f : vis), CGRectGetMidY(CGRectIsEmpty(vis) ? f : vis));
+    d[@"center"] = [NSString stringWithFormat:@"%.0f,%.0f", c.x, c.y];
+    NSString *l = DBStr(el, @selector(accessibilityLabel)), *i = DBStr(el, @selector(accessibilityIdentifier)),
+             *v = DBStr(el, @selector(accessibilityValue)), *t = [el isKindOfClass:UIView.class] ? DBViewText(el) : nil;
+    if (l) d[@"l"] = l;
+    if (i) d[@"id"] = i;
+    if (v) d[@"v"] = v;
+    if (t && ![t isEqualToString:l]) d[@"t"] = t;
+    UIAccessibilityTraits tr = [el respondsToSelector:@selector(accessibilityTraits)] ? [el accessibilityTraits] : 0;
+    if ([el isKindOfClass:UIControl.class]) { tr |= UIAccessibilityTraitButton; if (!((UIControl *)el).enabled) tr |= UIAccessibilityTraitNotEnabled; }
+    if ([el isKindOfClass:UITextField.class] || [el isKindOfClass:UITextView.class]) d[@"input"] = @YES;
+    NSArray *tn = DBTraitNames(tr);
+    if (tn.count) d[@"traits"] = tn;
+    // Hittable: the topmost view under the center is the element, inside it, or (for accessibility elements) inside its container.
+    CGPoint local = CGPointZero;
+    UIWindow *w = CGRectIsEmpty(vis) ? nil : DBWindowAt(c, &local);
+    UIView *hit = w ? [w hitTest:local withEvent:nil] : nil;
+    UIView *anchor = [el isKindOfClass:UIView.class] ? el : nil;
+    if (!anchor) {
+        id cont = el;
+        for (int k = 0; k < 12 && cont && ![cont isKindOfClass:UIView.class]; k++)
+            cont = [cont respondsToSelector:@selector(accessibilityContainer)] ? [cont accessibilityContainer] : nil;
+        anchor = [cont isKindOfClass:UIView.class] ? cont : nil;
+    }
+    BOOL ok = hit && anchor && ([hit isDescendantOfView:anchor] || [anchor isDescendantOfView:hit]);
+    d[@"hit"] = @(ok);
+    if (!ok && hit) d[@"hitClass"] = NSStringFromClass(hit.class);
+    return d;
+}
+
+static BOOL DBWant(NSString *have, id want, BOOL exact) {
+    if (![want isKindOfClass:NSString.class] || ![want length]) return YES;   // no constraint
+    if (!have.length) return NO;
+    return exact ? [have isEqualToString:want] : [have localizedCaseInsensitiveContainsString:want];
+}
+
+/// q nil: every element worth showing (labelled, identified, text, input or control). q: id/label/text/value/class/trait/exact.
+- (NSArray *)elements:(NSDictionary *)q limit:(NSUInteger)limit {
+    DBEnableAXAutomation();
+    CGRect screen = UIScreen.mainScreen.bounds;
+    BOOL exact = [q[@"exact"] boolValue];
+    NSMutableArray *out = [NSMutableArray new];
+    NSHashTable *seen = [NSHashTable weakObjectsHashTable];
+    __block int visited = 0;
+    __block void (^walk)(id, int);
+    walk = ^(id el, int depth) {
+        if (out.count >= limit || depth > 80 || ++visited > 20000 || [seen containsObject:el]) return;
+        [seen addObject:el];
+        if ([el isKindOfClass:UIView.class]) {
+            UIView *v = el;
+            if (v.hidden || v.alpha < 0.01) return;
+        }
+        NSString *l = DBStr(el, @selector(accessibilityLabel)), *i = DBStr(el, @selector(accessibilityIdentifier));
+        NSString *t = [el isKindOfClass:UIView.class] ? DBViewText(el) : nil, *v = DBStr(el, @selector(accessibilityValue));
+        BOOL interesting = l || i || t || [el isKindOfClass:UIControl.class] || [el isKindOfClass:UITextField.class] || [el isKindOfClass:UITextView.class];
+        BOOL match;
+        if (!q) match = interesting;
+        else {
+            NSString *text = t ?: l;
+            match = interesting && DBWant(i, q[@"id"], exact) && DBWant(l ?: t, q[@"label"], exact) && DBWant(text, q[@"text"], exact)
+                    && DBWant(v, q[@"value"], exact) && DBWant(NSStringFromClass([el class]), q[@"class"], NO);
+            if (match && [q[@"trait"] isKindOfClass:NSString.class]) {
+                UIAccessibilityTraits tr = [el respondsToSelector:@selector(accessibilityTraits)] ? [el accessibilityTraits] : 0;
+                if ([el isKindOfClass:UIControl.class]) tr |= UIAccessibilityTraitButton;
+                match = [DBTraitNames(tr) containsObject:q[@"trait"]];
+            }
+        }
+        if (match) { NSDictionary *d = [self describe:el screen:screen]; if (d) [out addObject:d]; }
+        if ([el isKindOfClass:UIView.class]) {
+            for (UIView *s in [((UIView *)el).subviews reverseObjectEnumerator]) walk(s, depth + 1);
+        }
+        for (id c in DBAXChildren(el)) if (![c isKindOfClass:UIView.class] || ((UIView *)c).superview != el) walk(c, depth + 1);
+    };
+    for (UIWindow *w in DBWindows().reverseObjectEnumerator) { if (!w.hidden) walk(w, 0); }
+    walk = nil;
+    return out;
+}
+
 - (void)ui:(NSString *)op args:(NSDictionary *)a reply:(DBReply)reply {
     NSArray<UIWindow *> *windows = DBWindows();
     if ([op isEqualToString:@"ui.tree"]) {
@@ -1288,6 +1657,55 @@ static id DBReturnValue(NSInvocation *inv, const char *type) {
             NSString *e2 = DBSendTouch(touch, w, lb, UITouchPhaseEnded);
             reply(e2 ? DBErr(@"%@", e2) : @{@"window": NSStringFromClass(w.class), @"hit": hitClass,
                                             @"local": [NSString stringWithFormat:@"%.0f,%.0f", la.x, la.y]});
+        });
+        return;
+    }
+    if ([op isEqualToString:@"ui.find"] || [op isEqualToString:@"ui.elements"]) {
+        BOOL all = [op isEqualToString:@"ui.elements"];
+        NSUInteger limit = a[@"limit"] ? [a[@"limit"] unsignedIntegerValue] : (all ? 400 : 50);
+        NSArray *els = [self elements:all ? nil : a limit:limit];
+        return reply(@{@"elements": els, @"count": @(els.count), @"screen": DBRect(UIScreen.mainScreen.bounds),
+                       @"top": NSStringFromClass([self topVC].class) ?: NSNull.null, @"ax": @(DBEnableAXAutomation())});
+    }
+    if ([op isEqualToString:@"ui.wait"]) {
+        // Poll until an element matching the query appears (gone=true: disappears). timeout seconds, default 10.
+        double timeout = a[@"timeout"] ? [a[@"timeout"] doubleValue] : 10, interval = 0.25;
+        BOOL gone = [a[@"gone"] boolValue];
+        CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
+        __block void (^poll)(void) = nil;
+        poll = ^{
+            NSArray *els = [self elements:a limit:1];
+            BOOL done = gone ? els.count == 0 : els.count > 0;
+            double waited = CFAbsoluteTimeGetCurrent() - t0;
+            if (done || waited > timeout) {
+                poll = nil;  // breaks the self-reference cycle
+                if (done) return reply(@{@"found": @(!gone), @"element": els.firstObject ?: NSNull.null, @"waited": @(round(waited * 100) / 100)});
+                return reply(DBErr(@"timeout after %.1fs waiting for %@", waited, gone ? @"element to go away" : @"element"));
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_main_queue(), poll);
+        };
+        poll();
+        return;
+    }
+    if ([op isEqualToString:@"ui.tapq"]) {
+        // Semantic tap: find (id/label/text/class/trait, index) then a real synthetic touch at the element's center.
+        NSArray *els = [self elements:a limit:50];
+        NSUInteger idx = [a[@"index"] unsignedIntegerValue];
+        if (idx >= els.count) return reply(DBErr(@"no element matches (%lu found)", (unsigned long)els.count));
+        NSDictionary *el = els[idx];
+        CGPoint c = CGPointFromString([NSString stringWithFormat:@"{%@}", el[@"center"]]);
+        if (![el[@"hit"] boolValue] && ![a[@"force"] boolValue])
+            return reply(DBErr(@"element is covered or offscreen (hit test lands on %@); pass force=true to tap anyway", el[@"hitClass"] ?: @"nothing"));
+        CGPoint local = CGPointZero;
+        UIWindow *w = DBWindowAt(c, &local);
+        if (!w) return reply(DBErr(@"no window at %.0f,%.0f", c.x, c.y));
+        UITouch *touch = [UITouch new];
+        NSString *e = DBSendTouch(touch, w, local, UITouchPhaseBegan);
+        if (e) return reply(DBErr(@"%@", e));
+        double hold = a[@"hold"] ? [a[@"hold"] doubleValue] : 0.06;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *e2 = DBSendTouch(touch, w, local, UITouchPhaseEnded);
+            reply(e2 ? DBErr(@"%@", e2) : @{@"tapped": el, @"matches": @(els.count)});
         });
         return;
     }
@@ -1432,3 +1850,30 @@ void LCDevBusStart(NSString *role, NSString *app) {
     LCDevBusAgent *a = LCDevBusAgent.shared;
     [a startWithRole:role app:app];
 }
+
+void LCDevBusOnStart(void (^hook)(NSString *role)) {
+    DBExtInit();
+    @synchronized (gExtLock) { [gStartHooks addObject:[hook copy]]; }
+}
+
+void LCDevBusLog(NSString *msg) { [LCDevBusAgent.shared log:msg ?: @""]; }
+void LCDevBusEmit(NSDictionary *event) { if (event) [LCDevBusAgent.shared sendJSON:event]; }
+void LCDevBusWake(NSString *why) { [LCDevBusAgent.shared wakeAsync:why ?: @"ext"]; }
+NSString *LCDevBusRole(void) { return LCDevBusAgent.shared.role; }
+NSString *LCDevBusGroupDir(void) { NSString *g = LCSharedUtils.appGroupPath.path; return g ? [g stringByAppendingPathComponent:@"LiveContainer"] : nil; }
+
+void LCDevBusSetStatus(NSString *key, id value) {
+    if (!key) return;
+    DBExtInit();
+    BOOL changed;
+    @synchronized (gExtLock) {
+        changed = ![gStatus[key] isEqual:value];
+        if (value) gStatus[key] = value; else [gStatus removeObjectForKey:key];
+    }
+    if (changed) [LCDevBusAgent.shared statusChanged];
+}
+
+// Extension modules share this translation unit (static helpers above) and need no Xcode project entries.
+#include "LCDevBusExtSys.m"
+#include "LCDevBusExtBLE.m"
+#include "LCDevBusExtFLEX.m"
