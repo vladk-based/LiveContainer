@@ -1559,13 +1559,15 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
     return exact ? [have isEqualToString:want] : [have localizedCaseInsensitiveContainsString:want];
 }
 
-/// q nil: every element worth showing (labelled, identified, text, input or control). q: id/label/text/value/class/trait/exact.
+/// q nil: every element worth showing (labelled, identified, text, input or control). q: ident/label/text/value/class/trait/exact.
+/// ("ident" = accessibilityIdentifier: "id" is the RPC id and "timeout" is taken by the hub.)
 - (NSArray *)elements:(NSDictionary *)q limit:(NSUInteger)limit {
     DBEnableAXAutomation();
     CGRect screen = UIScreen.mainScreen.bounds;
     BOOL exact = [q[@"exact"] boolValue];
     NSMutableArray *out = [NSMutableArray new];
     NSHashTable *seen = [NSHashTable weakObjectsHashTable];
+    NSMutableSet *keys = [NSMutableSet new];
     __block int visited = 0;
     __block void (^walk)(id, int);
     walk = ^(id el, int depth) {
@@ -1582,7 +1584,7 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
         if (!q) match = interesting;
         else {
             NSString *text = t ?: l;
-            match = interesting && DBWant(i, q[@"id"], exact) && DBWant(l ?: t, q[@"label"], exact) && DBWant(text, q[@"text"], exact)
+            match = interesting && DBWant(i, q[@"ident"], exact) && DBWant(l ?: t, q[@"label"], exact) && DBWant(text, q[@"text"], exact)
                     && DBWant(v, q[@"value"], exact) && DBWant(NSStringFromClass([el class]), q[@"class"], NO);
             if (match && [q[@"trait"] isKindOfClass:NSString.class]) {
                 UIAccessibilityTraits tr = [el respondsToSelector:@selector(accessibilityTraits)] ? [el accessibilityTraits] : 0;
@@ -1590,7 +1592,12 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
                 match = [DBTraitNames(tr) containsObject:q[@"trait"]];
             }
         }
-        if (match) { NSDictionary *d = [self describe:el screen:screen]; if (d) [out addObject:d]; }
+        if (match) {
+            NSDictionary *d = [self describe:el screen:screen];
+            // UIKit views and their accessibility proxies describe the same thing: keep the first (topmost) one.
+            NSString *key = d ? [NSString stringWithFormat:@"%@|%@|%@", d[@"l"] ?: @"", d[@"t"] ?: @"", d[@"f"]] : nil;
+            if (key && ![keys containsObject:key]) { [keys addObject:key]; [out addObject:d]; }
+        }
         if ([el isKindOfClass:UIView.class]) {
             for (UIView *s in [((UIView *)el).subviews reverseObjectEnumerator]) walk(s, depth + 1);
         }
@@ -1668,8 +1675,8 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
                        @"top": NSStringFromClass([self topVC].class) ?: NSNull.null, @"ax": @(DBEnableAXAutomation())});
     }
     if ([op isEqualToString:@"ui.wait"]) {
-        // Poll until an element matching the query appears (gone=true: disappears). timeout seconds, default 10.
-        double timeout = a[@"timeout"] ? [a[@"timeout"] doubleValue] : 10, interval = 0.25;
+        // Poll until an element matching the query appears (gone=true: disappears). secs: default 10.
+        double timeout = a[@"secs"] ? [a[@"secs"] doubleValue] : 10, interval = 0.25;
         BOOL gone = [a[@"gone"] boolValue];
         CFAbsoluteTime t0 = CFAbsoluteTimeGetCurrent();
         __block void (^poll)(void) = nil;
@@ -1684,7 +1691,8 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(interval * NSEC_PER_SEC)), dispatch_get_main_queue(), poll);
         };
-        poll();
+        void (^first)(void) = poll;  // a strong local: the block clears `poll` (its last other reference) while running
+        first();
         return;
     }
     if ([op isEqualToString:@"ui.tapq"]) {
