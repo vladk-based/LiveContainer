@@ -175,12 +175,12 @@ final class LCDevBus: NSObject {
     }
 
     private func beginPut(id: Any, name: String, size: Int, install: Bool) {
-        let inbox = LCPath.docPath.appendingPathComponent("Inbox")
+        let inbox = LCPath.docPath.appendingPathComponent("Drop")
         do { try FileManager.default.createDirectory(at: inbox, withIntermediateDirectories: true) } catch { log("mkdir: \(error)") }
         log("put \(name) \(size)b -> \(inbox.path)")
         let url = inbox.appendingPathComponent((name as NSString).lastPathComponent)
         FileManager.default.createFile(atPath: url.path, contents: nil)
-        do { incoming = try FileHandle(forWritingTo: url) } catch { log("open: \(error)") }
+        do { incoming = try FileHandle(forWritingTo: url) } catch { log("open: \(error)"); send(["id": id, "ok": false, "error": "open failed"]); return }
         incomingURL = url
         incomingLeft = size
         incomingId = id
