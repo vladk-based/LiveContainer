@@ -95,6 +95,7 @@ struct LCTabView: View {
             }
         }
         .task {
+            LCDevBus.shared.start()
             closeDuplicatedWindow()
             checkLastLaunchError()
             checkTeamId()

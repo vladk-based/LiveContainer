@@ -90,7 +90,7 @@ class SharedModel: ObservableObject {
     public static let keychainAccessGroupCount = 128
     
     func updateMultiLCStatus() {
-        if LCUtils.appUrlScheme()?.lowercased() != "livecontainer" {
+        if !["livecontainer", "lcdev"].contains(LCUtils.appUrlScheme()?.lowercased() ?? "") {
             multiLCStatus = 2
         } else {
             multiLCStatus = 0

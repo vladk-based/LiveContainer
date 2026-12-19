@@ -665,7 +665,8 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                 self.installOptions.append(AppReplaceOption(isReplace: true, nameOfFolderToInstall: app.appInfo.relativeBundlePath, appToReplace: app))
             }
 
-            guard let installOptionChosen = await installReplaceAlert.open() else {
+            let busChoice = LCDevBus.shared.autoReplace ? installOptions.first(where: { $0.isReplace }) : nil
+            guard let installOptionChosen = busChoice ?? (await installReplaceAlert.open()) else {
                 // user cancelled
                 self.installprogressVisible = false
                 try fm.removeItem(at: payloadPath)

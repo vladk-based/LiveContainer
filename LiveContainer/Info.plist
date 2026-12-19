@@ -46,7 +46,7 @@
 			<string>com.kdt.livecontainer.urlscheme</string>
 			<key>CFBundleURLSchemes</key>
 			<array>
-				<string>livecontainer</string>
+				<string>lcdev</string>
 			</array>
 		</dict>
 	</array>
