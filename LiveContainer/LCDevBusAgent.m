@@ -18,6 +18,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <dirent.h>
 #include <fcntl.h>
 #include <unistd.h>
@@ -142,6 +143,95 @@ static NSString *DBRect(CGRect r) {
     return [NSString stringWithFormat:@"%.0f,%.0f,%.0f,%.0f", r.origin.x, r.origin.y, r.size.width, r.size.height];
 }
 
+#pragma mark - synthetic touches (the KIF technique: UITouch + IOHIDEvent fed to -[UIApplication sendEvent:])
+
+typedef struct __IOHIDEvent *DBHIDEventRef;
+typedef DBHIDEventRef (*DBHIDDigitizer_t)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t,
+                                          double, double, double, double, double, Boolean, Boolean, uint32_t);
+typedef DBHIDEventRef (*DBHIDFinger_t)(CFAllocatorRef, uint64_t, uint32_t, uint32_t, uint32_t, double, double, double, double,
+                                       double, double, double, double, double, double, Boolean, Boolean, uint32_t);
+typedef void (*DBHIDAppend_t)(DBHIDEventRef, DBHIDEventRef, uint32_t);
+typedef void (*DBHIDSetInt_t)(DBHIDEventRef, uint32_t, long);
+
+static DBHIDEventRef DBHIDEventForTouch(CGPoint p, UITouchPhase phase, NSString **err) {
+    static DBHIDDigitizer_t digitizer;
+    static DBHIDFinger_t finger;
+    static DBHIDAppend_t append;
+    static DBHIDSetInt_t setInt;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dlopen("/System/Library/Frameworks/IOKit.framework/IOKit", RTLD_LAZY);
+        digitizer = (DBHIDDigitizer_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerEvent");
+        finger = (DBHIDFinger_t)dlsym(RTLD_DEFAULT, "IOHIDEventCreateDigitizerFingerEventWithQuality");
+        append = (DBHIDAppend_t)dlsym(RTLD_DEFAULT, "IOHIDEventAppendEvent");
+        setInt = (DBHIDSetInt_t)dlsym(RTLD_DEFAULT, "IOHIDEventSetIntegerValue");
+    });
+    if (!digitizer || !finger || !append || !setInt) { *err = @"IOHIDEvent functions not found"; return NULL; }
+    const uint32_t hand = 3, range = 1 << 0, touch = 1 << 1, position = 1 << 2, displayIntegrated = 0xB0019;
+    uint64_t t = mach_absolute_time();
+    DBHIDEventRef h = digitizer(kCFAllocatorDefault, t, hand, 0, 0, touch, 0, 0, 0, 0, 0, 0, 0, 0, 0);
+    setInt(h, displayIntegrated, 1);
+    uint32_t mask = phase == UITouchPhaseMoved ? position : (range | touch);
+    Boolean down = phase != UITouchPhaseEnded && phase != UITouchPhaseCancelled;
+    DBHIDEventRef f = finger(kCFAllocatorDefault, t, 1, 2, mask, p.x, p.y, 0, 0, 0, 0, 0, 0, 0, 0, down, down, 0);
+    setInt(f, displayIntegrated, 1);
+    append(h, f, 0);
+    CFRelease(f);
+    return h;
+}
+
+static void DBMsg(id obj, NSString *selName, NSMutableArray *missing, void (^call)(SEL sel)) {
+    SEL sel = NSSelectorFromString(selName);
+    if ([obj respondsToSelector:sel]) call(sel); else [missing addObject:selName];
+}
+
+/// Sends one phase of `touch` (created on Began). Returns an error string or nil.
+static NSString *DBSendTouch(UITouch *touch, UIWindow *w, CGPoint p, UITouchPhase phase) {
+    NSMutableArray *missing = [NSMutableArray new];
+    NSString *err = nil;
+    DBHIDEventRef hid = DBHIDEventForTouch(p, phase, &err);
+    if (!hid) return err;
+    NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (phase == UITouchPhaseBegan) {
+        UIView *hit = [w hitTest:p withEvent:nil];
+        DBMsg(touch, @"setWindow:", missing, ^(SEL s) { ((void (*)(id, SEL, id))objc_msgSend)(touch, s, w); });
+        DBMsg(touch, @"_setLocationInWindow:resetPrevious:", missing, ^(SEL s) { ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, s, p, YES); });
+        DBMsg(touch, @"setView:", missing, ^(SEL s) { ((void (*)(id, SEL, id))objc_msgSend)(touch, s, hit); });
+        DBMsg(touch, @"_setIsFirstTouchForView:", missing, ^(SEL s) { ((void (*)(id, SEL, BOOL))objc_msgSend)(touch, s, YES); });
+        DBMsg(touch, @"setTapCount:", missing, ^(SEL s) { ((void (*)(id, SEL, NSUInteger))objc_msgSend)(touch, s, 1); });
+        SEL gv = NSSelectorFromString(@"setGestureView:");
+        if ([touch respondsToSelector:gv]) ((void (*)(id, SEL, id))objc_msgSend)(touch, gv, hit);
+    } else {
+        DBMsg(touch, @"_setLocationInWindow:resetPrevious:", missing, ^(SEL s) { ((void (*)(id, SEL, CGPoint, BOOL))objc_msgSend)(touch, s, p, NO); });
+    }
+    DBMsg(touch, @"setPhase:", missing, ^(SEL s) { ((void (*)(id, SEL, NSInteger))objc_msgSend)(touch, s, phase); });
+    DBMsg(touch, @"setTimestamp:", missing, ^(SEL s) { ((void (*)(id, SEL, NSTimeInterval))objc_msgSend)(touch, s, now); });
+    DBMsg(touch, @"_setHidEvent:", missing, ^(SEL s) { ((void (*)(id, SEL, DBHIDEventRef))objc_msgSend)(touch, s, hid); });
+    UIApplication *app = UIApplication.sharedApplication;
+    UIEvent *ev = nil;
+    SEL te = NSSelectorFromString(@"_touchesEvent");
+    if ([app respondsToSelector:te]) ev = ((id (*)(id, SEL))objc_msgSend)(app, te); else [missing addObject:@"_touchesEvent"];
+    if (ev) {
+        DBMsg(ev, @"_clearTouches", missing, ^(SEL s) { ((void (*)(id, SEL))objc_msgSend)(ev, s); });
+        DBMsg(ev, @"_setHIDEvent:", missing, ^(SEL s) { ((void (*)(id, SEL, DBHIDEventRef))objc_msgSend)(ev, s, hid); });
+        DBMsg(ev, @"_addTouch:forDelayedDelivery:", missing, ^(SEL s) { ((void (*)(id, SEL, id, BOOL))objc_msgSend)(ev, s, touch, NO); });
+    }
+    CFRelease(hid);
+    if (missing.count) return [@"missing private API: " stringByAppendingString:[missing componentsJoinedByString:@", "]];
+    [app sendEvent:ev];
+    return nil;
+}
+
+/// Window under a screen point (topmost visible first) and the point in its coordinates.
+static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
+    for (UIWindow *w in DBWindows().reverseObjectEnumerator) {
+        if (w.hidden || w.alpha < 0.01) continue;
+        CGPoint p = [w convertPoint:screen fromWindow:nil];
+        if ([w pointInside:p withEvent:nil]) { *local = p; return w; }
+    }
+    return nil;
+}
+
 #pragma mark - agent
 
 @interface LCDevBusAgent : NSObject
@@ -234,8 +324,10 @@ static NSString *DBRect(CGRect r) {
     });
     nw_path_monitor_start(_monitor);
 
+    // keepalive: bool, or {"host":true,"liveprocess":true,"guest":false}; default on for host and liveprocess
     id ka = _cfg[@"keepalive"];
-    BOOL keep = ka ? [ka boolValue] : [role isEqualToString:@"host"];
+    if ([ka isKindOfClass:NSDictionary.class]) ka = ka[role];
+    BOOL keep = ka ? [ka boolValue] : ![role isEqualToString:@"guest"];
     if (keep) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ [self setKeepalive:YES]; });
     }
@@ -562,8 +654,8 @@ static NSString *DBRect(CGRect r) {
     NSMutableArray *ops = [@[@"ping", @"info", @"fs.ls", @"fs.stat", @"fs.rm", @"fs.mkdir", @"fs.mv", @"fs.read", @"fs.write",
                             @"get", @"put", @"defaults.get", @"defaults.set", @"defaults.del", @"defaults.dump", @"pb.get", @"pb.set",
                             @"url.open", @"objc.kvc", @"objc.call", @"objc.classes", @"objc.methods", @"ui.tree", @"ui.screenshot",
-                            @"ui.tap", @"ui.type", @"dlopen", @"log.backlog", @"keepalive", @"probe", @"proc.exit", @"proc.ui",
-                            @"proc.launch"] mutableCopy];
+                            @"ui.tap", @"ui.type", @"ui.touch", @"ui.drag", @"dlopen", @"log.backlog", @"keepalive", @"probe",
+                            @"proc.exit", @"proc.ui", @"proc.launch", @"proc.crash"] mutableCopy];
     [ops addObjectsFromArray:_hostOps.allKeys];
     return ops;
 }
@@ -616,7 +708,8 @@ static NSString *DBRect(CGRect r) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
         mainOps = [NSSet setWithArray:@[@"pb.get", @"pb.set", @"url.open", @"objc.kvc", @"objc.call", @"ui.tree", @"ui.screenshot",
-                                        @"ui.tap", @"ui.type", @"keepalive", @"proc.exit", @"proc.ui", @"proc.launch"]];
+                                        @"ui.tap", @"ui.type", @"ui.touch", @"ui.drag", @"keepalive", @"proc.exit", @"proc.ui",
+                                        @"proc.launch", @"proc.crash"]];
     });
     void (^run)(void) = ^{
         @try {
@@ -724,6 +817,14 @@ static NSDictionary *DBErr(NSString *fmt, ...) {
         reply(@{@"keepalive": @(_keepalive), @"playing": @(_player.isPlaying)});
     } else if ([op isEqualToString:@"probe"]) {
         reply([self probe:a[@"what"]]);
+    } else if ([op isEqualToString:@"proc.crash"]) {
+        // Test the crash capture: an uncaught exception (default) or a bad memory access.
+        BOOL segv = [a[@"kind"] isEqual:@"segv"];
+        reply(@{@"crashing": segv ? @"segv" : @"exception"});
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (segv) { volatile int *p = (int *)(uintptr_t)8; *p = 1; }
+            @throw [NSException exceptionWithName:@"DevBusTestCrash" reason:@"proc.crash requested over devbus" userInfo:nil];
+        });
     } else if ([op isEqualToString:@"proc.exit"]) {
         reply(@{@"exiting": @YES});
         int code = [a[@"code"] intValue];
@@ -1152,6 +1253,33 @@ static id DBReturnValue(NSInvocation *inv, const char *type) {
         NSString *how = [self activate:el];
         return how ? reply(@{@"tapped": NSStringFromClass([el class]), @"how": how}) : reply(DBErr(@"found %@ but could not activate it", [el class]));
     }
+    if ([op isEqualToString:@"ui.touch"] || [op isEqualToString:@"ui.drag"]) {
+        BOOL drag = [op isEqualToString:@"ui.drag"];
+        CGPoint pa = CGPointMake([a[@"x"] doubleValue], [a[@"y"] doubleValue]);
+        CGPoint pb = drag ? CGPointMake([a[@"x2"] doubleValue], [a[@"y2"] doubleValue]) : pa;
+        CGPoint la = CGPointZero;
+        UIWindow *w = DBWindowAt(pa, &la);
+        if (!w) return reply(DBErr(@"no window at %.0f,%.0f", pa.x, pa.y));
+        CGPoint lb = drag ? [w convertPoint:pb fromWindow:nil] : la;
+        NSUInteger steps = drag ? MAX((NSUInteger)1, [a[@"steps"] unsignedIntegerValue] ?: 12) : 0;
+        double dur = drag ? (a[@"duration"] ? [a[@"duration"] doubleValue] : 0.35) : (a[@"hold"] ? [a[@"hold"] doubleValue] : 0.06);
+        UITouch *touch = [UITouch new];
+        NSString *e = DBSendTouch(touch, w, la, UITouchPhaseBegan);
+        if (e) return reply(DBErr(@"%@", e));
+        NSString *hitClass = NSStringFromClass([w hitTest:la withEvent:nil].class) ?: @"nil";
+        for (NSUInteger i = 1; i <= steps; i++) {
+            CGPoint p = CGPointMake(la.x + (lb.x - la.x) * i / steps, la.y + (lb.y - la.y) * i / steps);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dur * i / (steps + 1) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                DBSendTouch(touch, w, p, UITouchPhaseMoved);
+            });
+        }
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(dur * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            NSString *e2 = DBSendTouch(touch, w, lb, UITouchPhaseEnded);
+            reply(e2 ? DBErr(@"%@", e2) : @{@"window": NSStringFromClass(w.class), @"hit": hitClass,
+                                            @"local": [NSString stringWithFormat:@"%.0f,%.0f", la.x, la.y]});
+        });
+        return;
+    }
     if ([op isEqualToString:@"ui.type"]) {
         UIView *fr = nil;
         for (UIWindow *w in windows) if ((fr = DBFirstResponder(w))) break;
@@ -1172,8 +1300,15 @@ static id DBReturnValue(NSInvocation *inv, const char *type) {
     id<DBAudioSession> session = ((id (*)(id, SEL))objc_msgSend)(S, NSSelectorFromString(@"sharedInstance"));
     NSError *e = nil;
     if (on) {
-        [session setCategory:@"AVAudioSessionCategoryPlayback" withOptions:1 /* MixWithOthers */ error:&e];
-        [session setActive:YES error:&e];
+        // In a guest the audio session is the guest's own: only claim it if the guest has not configured it.
+        NSString *cat = [(id)session respondsToSelector:@selector(category)] ? [(id)session performSelector:@selector(category)] : nil;
+        BOOL claim = [_role isEqualToString:@"host"] || !cat || [cat isEqualToString:@"AVAudioSessionCategorySoloAmbient"];
+        if (claim) {
+            [session setCategory:@"AVAudioSessionCategoryPlayback" withOptions:1 /* MixWithOthers */ error:&e];
+            [session setActive:YES error:&e];
+        } else {
+            [self log:[NSString stringWithFormat:@"keepalive: guest owns the audio session (%@), not touching it", cat]];
+        }
         id<DBAudioPlayer> p = [(id<DBAudioPlayer>)[P alloc] initWithData:DBSilentWAV() error:&e];
         p.numberOfLoops = -1;
         p.volume = 0;
@@ -1181,6 +1316,7 @@ static id DBReturnValue(NSInvocation *inv, const char *type) {
         _player = p;
         _keepalive = YES;
         [self log:[NSString stringWithFormat:@"keepalive on (play=%d err=%@)", ok, e.localizedDescription ?: @"none"]];
+        dispatch_async(_q, ^{ if (self->_ready) [self sendJSON:[self hello]]; });
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             [NSNotificationCenter.defaultCenter addObserverForName:@"AVAudioSessionInterruptionNotification" object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) {
