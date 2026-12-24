@@ -178,6 +178,7 @@ final class LCDevBus: NSObject {
     }
 
     private func route(_ url: URL) {
+        if showsLauncher(url) { return }
         let m = DataManager.shared.model
         m.selectedTab = .apps
         DispatchQueue.main.async { m.deepLink = url }

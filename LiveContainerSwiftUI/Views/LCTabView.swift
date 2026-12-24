@@ -116,6 +116,7 @@ struct LCTabView: View {
     }
     
     func dispatchURL(url: URL) {
+        if showsLauncher(url) { return }
         repeat {
             if url.isFileURL {
                 sharedModel.selectedTab = .apps

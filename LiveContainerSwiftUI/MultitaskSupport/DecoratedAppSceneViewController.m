@@ -310,6 +310,15 @@
 
 - (void)minimizeWindow {
     if (self.view.hidden) return;
+    // on the way back from the background animations do not run, and the window would stay
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        [self.view.layer removeAllAnimations];
+        self.view.alpha = 0;
+        self.view.hidden = YES;
+        [self.view.superview sendSubviewToBack:self.view];
+        [MultitaskDockManager.shared refreshOverlay];
+        return;
+    }
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.alpha = 0;
         self.view.transform = CGAffineTransformMakeScale(0.1, 0.1);

@@ -1242,3 +1242,14 @@ struct LoadingIconView: View {
         }
     }
 }
+
+/// lcdev://livecontainer-launch?bundle-name=ui: LC Dev's own screen, with its apps still running behind it.
+/// Done as the link arrives, usually on the way back from the background, so the app does not flash by first.
+func showsLauncher(_ url: URL) -> Bool {
+    guard #available(iOS 16.0, *), url.host?.lowercased() == "livecontainer-launch",
+          URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?.first(where: { $0.name == "bundle-name" })?.value == "ui"
+    else { return false }
+    DataManager.shared.model.selectedTab = .apps
+    MultitaskDockManager.shared.minimizeAllWindows()
+    return true
+}
