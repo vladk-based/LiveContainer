@@ -1,6 +1,7 @@
 import Combine
 import Foundation
 import LocalAuthentication
+import UniformTypeIdentifiers
 
 @MainActor
 final class ShareExtensionViewModel: ObservableObject {
@@ -22,7 +23,7 @@ final class ShareExtensionViewModel: ObservableObject {
     init() {
         sharedDefaults = UserDefaults(suiteName: LCSharedUtils.appGroupID())
         appGroupRootURL = LCSharedUtils.appGroupPath()?.appendingPathComponent("LiveContainer")
-        privateDocURL = Self.resolvePrivateDocURL(sharedDefaults: sharedDefaults)
+        privateDocURL = LCDevShare.isDev ? nil : Self.resolvePrivateDocURL(sharedDefaults: sharedDefaults)
         privateDocAccessing = privateDocURL != nil
         reloadApps()
     }
@@ -94,6 +95,12 @@ final class ShareExtensionViewModel: ObservableObject {
 
     func suggestedApps() -> [ShareApp] {
         var apps = recommendedApps()
+        if case .file(let url) = payload.kind, let type = UTType(filenameExtension: url.pathExtension) {
+            let already = apps
+            apps += visibleApps.filter { app in
+                !already.contains(app) && app.documentTypes.contains { UTType($0).map(type.conforms(to:)) ?? false }
+            }
+        }
         if shouldShowInstallAction(),
            let sideStoreApp = visibleApps.first(where: { $0.isBuiltInSideStore }),
            !apps.contains(where: { $0.id == sideStoreApp.id }) {
@@ -155,6 +162,9 @@ final class ShareExtensionViewModel: ObservableObject {
         var apps: [ShareApp] = []
         if let privateDocURL {
             apps.append(contentsOf: loadApps(root: privateDocURL, isShared: false))
+        }
+        if LCDevShare.isDev, let appGroupRootURL {
+            apps.append(contentsOf: LCDevShare.apps(root: appGroupRootURL))
         }
         if let appGroupRootURL {
             apps.append(contentsOf: loadApps(root: appGroupRootURL, isShared: true))
@@ -527,7 +537,7 @@ final class ShareExtensionViewModel: ObservableObject {
     }
 
     private func buildLaunchURL(for item: ShareLaunchItem, launchURLString: String?) -> URL? {
-        var schemeToLaunch = "livecontainer"
+        var schemeToLaunch = LCDevShare.scheme
         var newLaunch = false
 
         if var runningLC = LCSharedUtils.getContainerUsingLCScheme(withFolderName: item.container.folderName) {
@@ -537,7 +547,7 @@ final class ShareExtensionViewModel: ObservableObject {
             schemeToLaunch = runningLC
         } else {
             newLaunch = true
-            schemeToLaunch = item.app.isShared ? (firstFreeInstalledLC() ?? "livecontainer") : "livecontainer"
+            schemeToLaunch = item.app.isShared ? (firstFreeInstalledLC() ?? LCDevShare.scheme) : LCDevShare.scheme
         }
 
         if newLaunch && !item.app.isHidden && !item.app.isLocked && !item.app.isJITNeeded {

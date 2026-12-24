@@ -227,7 +227,8 @@ static UIWindow *DBWindowAt(CGPoint screen, CGPoint *local) {
     for (UIWindow *w in DBWindows().reverseObjectEnumerator) {
         if (w.hidden || w.alpha < 0.01) continue;
         CGPoint p = [w convertPoint:screen fromWindow:nil];
-        if ([w pointInside:p withEvent:nil]) { *local = p; return w; }
+        // UITextEffectsWindow (created by the first touch or keyboard) covers the screen but hit-tests to nil
+        if ([w pointInside:p withEvent:nil] && [w hitTest:p withEvent:nil]) { *local = p; return w; }
     }
     return nil;
 }

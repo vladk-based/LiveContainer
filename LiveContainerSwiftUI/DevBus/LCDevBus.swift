@@ -25,7 +25,7 @@ final class LCDevBus: NSObject {
             reply(self.handle(req as? [String: Any] ?? [:]) as NSDictionary)
         }
         NotificationCenter.default.post(name: Notification.Name("LCDevBusRegister"), object: nil,
-                                        userInfo: ["ops": ["apps", "install", "launch", "url"], "handler": handler])
+                                        userInfo: ["ops": ["apps", "install", "launch", "url", "window"], "handler": handler])
         emitApps()
         appsSink = DataManager.shared.model.$apps
             .dropFirst()
@@ -35,6 +35,7 @@ final class LCDevBus: NSObject {
     }
 
     private func emitApps() {
+        writeShareCatalog()
         NotificationCenter.default.post(name: Notification.Name("LCDevBusEmit"), object: nil,
                                         userInfo: ["ev": "apps", "apps": appList()])
     }
@@ -44,6 +45,92 @@ final class LCDevBus: NSObject {
         return (m.apps + m.hiddenApps).map {
             ["name": $0.appInfo.displayName() ?? "", "bundle": $0.appInfo.bundleIdentifier() ?? "", "path": $0.appInfo.relativeBundlePath ?? ""]
         }
+    }
+
+    /// What the share extension offers. It cannot read LC Dev's private Documents (that needs a bookmark, which the
+    /// two LiveContainer installs overwrite and clear for each other), so the list goes into the app group.
+    private func writeShareCatalog() {
+        guard let group = LCSharedUtils.appGroupPath() else { return }
+        let m = DataManager.shared.model
+        let fm = FileManager.default
+        let dir = group.appendingPathComponent("LiveContainer/ShareCatalog", isDirectory: true)
+        try? fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        var entries: [[String: Any]] = []
+        for app in m.apps {
+            let info = app.appInfo
+            guard !info.isShared, let path = info.relativeBundlePath, let bundlePath = info.bundlePath() else { continue }
+            let bundleURL = URL(fileURLWithPath: bundlePath)
+            let plist = NSDictionary(contentsOf: bundleURL.appendingPathComponent("Info.plist"))
+            let types = (plist?["CFBundleDocumentTypes"] as? [[String: Any]] ?? [])
+                .flatMap { $0["LSItemContentTypes"] as? [String] ?? [] }
+            let icon = dir.appendingPathComponent("\(path).png")
+            for name in ["LCAppIconDark.png", "LCAppIconLight.png"] {
+                let source = bundleURL.appendingPathComponent(name)
+                guard fm.fileExists(atPath: source.path) else { continue }
+                try? fm.removeItem(at: icon)
+                try? fm.copyItem(at: source, to: icon)
+            }
+            entries.append(["path": path, "name": info.displayName() ?? path, "bundle": info.bundleIdentifier() ?? "",
+                            "locked": info.isLocked, "types": types,
+                            "containers": info.containers.map { ["folderName": $0.folderName, "name": $0.name] }])
+        }
+        (entries as NSArray).write(to: dir.appendingPathComponent("apps.plist"), atomically: true)
+    }
+
+    // MARK: guest windows (multitask mode)
+
+    @available(iOS 16.0, *)
+    private func guestWindows() -> [DecoratedAppSceneViewController] {
+        var found: [DecoratedAppSceneViewController] = []
+        func walk(_ view: UIView) {
+            if let vc = view._viewDelegate() as? DecoratedAppSceneViewController {
+                found.append(vc)
+                return
+            }
+            view.subviews.forEach(walk)
+        }
+        for scene in UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }) {
+            scene.windows.forEach(walk)
+        }
+        return found
+    }
+
+    private func window(_ d: [String: Any]) -> [String: Any] {
+        guard #available(iOS 16.0, *) else { return ["ok": false, "error": "needs iOS 16"] }
+        let all = guestWindows()
+        func describe(_ vc: DecoratedAppSceneViewController) -> [String: Any] {
+            let f = vc.view.frame
+            return ["app": vc.appSceneVC.bundleId ?? "", "container": vc.appSceneVC.dataUUID ?? "",
+                    "maximized": vc.isMaximized, "minimized": vc.view.isHidden,
+                    "frame": [f.origin.x, f.origin.y, f.width, f.height]]
+        }
+        let action = d["action"] as? String ?? "list"
+        if action == "list" { return ["ok": true, "windows": all.map(describe)] }
+        guard ["fullscreen", "maximize", "restore", "minimize", "show", "close"].contains(action) else {
+            return ["ok": false, "error": "action: list, fullscreen, maximize, restore, minimize, show or close"]
+        }
+        let want = d["app"] as? String
+        let matches = all.filter { want == nil || $0.appSceneVC.bundleId == want }
+        guard matches.count == 1, let vc = matches.first else {
+            return ["ok": false, "error": "\(matches.count) windows match, need exactly one", "windows": all.map(describe)]
+        }
+        if action != "minimize", action != "close" {
+            if vc.view.isHidden { vc.unminimizeWindowPiP() }
+            vc.view.superview?.bringSubviewToFront(vc.view)
+        }
+        // a maximized window loses its title bar while the dock is collapsed: that is real full screen
+        let dock = MultitaskDockManager.shared
+        if ["fullscreen", "maximize", "restore"].contains(action), dock.isCollapsed != (action == "fullscreen") {
+            dock.toggleDockCollapse()
+        }
+        switch action {
+        case "fullscreen" where !vc.isMaximized, "maximize" where !vc.isMaximized, "restore" where vc.isMaximized:
+            vc.perform(NSSelectorFromString("maximizeWindow"))   // LC's button: toggles
+        case "minimize": vc.minimizeWindow()
+        case "close": vc.perform(NSSelectorFromString("closeWindow"))
+        default: break
+        }
+        return ["ok": true, "app": vc.appSceneVC.bundleId ?? "", "action": action]
     }
 
     /// Files a guest received with install=true while the LC UI was not running (see LCDevBusAgent finishPut).
@@ -95,6 +182,8 @@ final class LCDevBus: NSObject {
             guard let url = lcURL("livecontainer-launch", q) else { return ["ok": false, "error": "bad bundle"] }
             route(url)
             return ["ok": true, "multitask": UserDefaults.standard.bool(forKey: "LCLaunchInMultitaskMode")]
+        case "window":
+            return window(d)
         case "url":
             guard let u = d["url"] as? String, let url = URL(string: u) else { return ["ok": false, "error": "bad url"] }
             route(url)

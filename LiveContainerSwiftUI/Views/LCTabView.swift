@@ -258,7 +258,7 @@ struct LCTabView: View {
     }
     
     func checkPrivateContainerBookmark() {
-        if sharedModel.multiLCStatus == 2 {
+        if sharedModel.multiLCStatus == 2 || LCUtils.appUrlScheme()?.lowercased() == "lcdev" {
             return
         }
         if LCUtils.appGroupUserDefault.object(forKey: "LCLaunchExtensionPrivateDocBookmark") != nil {
