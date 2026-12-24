@@ -1211,7 +1211,10 @@ struct LCAppListView : View, LCAppBannerDelegate, LCAppModelDelegate {
                         }
                     }
                 }
-                if let bundleId, bundleId != "ui"{
+                if bundleId == "ui" {
+                    // lcdev://livecontainer-launch?bundle-name=ui: LC Dev itself, with its apps still running behind it
+                    if #available(iOS 16.0, *) { MultitaskDockManager.shared.minimizeAllWindows() }
+                } else if let bundleId {
                     Task { await launchAppWithBundleId(bundleId: bundleId, container: containerName, urlStr: urlStr, forceJIT: forceJIT) }
                 }
             }
