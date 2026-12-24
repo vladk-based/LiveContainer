@@ -1894,3 +1894,4 @@ void LCDevBusSetStatus(NSString *key, id value) {
 #include "LCDevBusExtSys.m"
 #include "LCDevBusExtBLE.m"
 #include "LCDevBusExtFLEX.m"
+#include "LCDevBusExtCode.m"
