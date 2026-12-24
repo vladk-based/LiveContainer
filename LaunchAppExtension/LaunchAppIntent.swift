@@ -16,8 +16,8 @@ private struct LaunchAppExtensionError: LocalizedError {
 
 struct LaunchAppIntent: AppIntent {
     static let persistentIdentifier: String = "LaunchAppExtension"
-    static var title: LocalizedStringResource { "Launch App" }
-    static var description: IntentDescription { "This action directly launches an app in normal mode in LiveContainer. To get the launch URL, open LiveContainer, hold the app, tap \"Add to Home Screen\" -> \"Copy Launch URL\"" }
+    static var title: LocalizedStringResource { "Launch App in LC Dev" }
+    static var description: IntentDescription { "Opens an app inside LC Dev (use it for lcdev:// links; LiveContainer has its own Launch App action). To get the launch URL, open LC Dev, hold the app, tap \"Add to Home Screen\" -> \"Copy Launch URL\"" }
     @Parameter(title: "Launch URL")
     var launchURL: URL
     
