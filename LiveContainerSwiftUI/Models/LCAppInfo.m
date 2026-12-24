@@ -8,7 +8,26 @@
 #import "../../LiveContainer/LCSharedUtils.h"
 
 
-@implementation LCAppInfo
+@implementation LCAppInfo {
+    UIImage* _guestIcon;
+    NSDate* _guestIconDate;
+}
+
+- (NSString*)guestIconPath {
+    NSString* path = [NSString stringWithFormat:@"%@/LiveContainer/GuestIcons/%@.png", LCSharedUtils.appGroupPath.path, self.bundleIdentifier];
+    return [NSFileManager.defaultManager fileExistsAtPath:path] ? path : nil;
+}
+
+// reloaded when the file changes; nil when there is none or it is not an image
+- (UIImage*)guestIcon {
+    NSString* path = self.guestIconPath;
+    NSDate* date = path ? [NSFileManager.defaultManager attributesOfItemAtPath:path error:nil].fileModificationDate : nil;
+    if(![date isEqual:_guestIconDate]) {
+        _guestIconDate = date;
+        _guestIcon = date ? [UIImage imageWithContentsOfFile:path] : nil;
+    }
+    return _guestIcon;
+}
 
 - (instancetype)initWithBundlePath:(NSString*)bundlePath {
     self = [super init];
@@ -176,6 +195,10 @@
 }
 
 - (UIImage*)iconIsDarkIcon:(BOOL)isDarkIcon {
+    UIImage* guestIcon = [self guestIcon];
+    if(guestIcon) {
+        return guestIcon;
+    }
     // if icon is already loaded in memory, return it
     if(_cachedIcon && !isDarkIcon) {
         return _cachedIcon;
@@ -227,7 +250,7 @@
 }
 
 - (UIImage *)generateLiveContainerWrappedIconWithStyle:(GeneratedIconStyle)style {
-    UIImage* icon = [UIImage generateIconForBundleURL:[NSURL fileURLWithPath:_bundlePath] style:style hasBorder:NO];
+    UIImage* icon = [self guestIcon] ?: [UIImage generateIconForBundleURL:[NSURL fileURLWithPath:_bundlePath] style:style hasBorder:NO];
     if (![NSUserDefaults.standardUserDefaults boolForKey:@"LCFrameShortcutIcons"]) {
         return icon;
     }
@@ -244,13 +267,22 @@
     return newIcon;
 }
 
-- (NSDictionary *)generateWebClipConfigWithContainerId:(NSString*)containerId iconStyle:(GeneratedIconStyle)style{
-    NSString* appClipUrl;
+- (NSString*)launchURLWithContainerId:(NSString*)containerId {
+    NSURLComponents* url = [NSURLComponents new];
+    url.scheme = LCUtils.appUrlScheme;
+    url.host = @"livecontainer-launch";
+    NSMutableArray* query = [NSMutableArray arrayWithObject:[NSURLQueryItem queryItemWithName:@"bundle-name" value:self.bundlePath.lastPathComponent]];
     if(containerId) {
-        appClipUrl = [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@&container-folder-name=%@", self.bundlePath.lastPathComponent, containerId];
-    } else {
-        appClipUrl = [NSString stringWithFormat:@"livecontainer://livecontainer-launch?bundle-name=%@", self.bundlePath.lastPathComponent];
+        [query addObject:[NSURLQueryItem queryItemWithName:@"container-folder-name" value:containerId]];
     }
+    url.queryItems = query;
+    return url.string;
+}
+
+- (NSDictionary *)generateWebClipConfigWithContainerId:(NSString*)containerId iconStyle:(GeneratedIconStyle)style{
+    NSString* appClipUrl = [self launchURLWithContainerId:containerId];
+    // unique to this LiveContainer install, so it does not replace the other one's web clip of the same app
+    NSString* payloadId = [NSString stringWithFormat:@"%@.webclip.%@", NSBundle.mainBundle.bundleIdentifier, self.bundleIdentifier];
     
     UIImage* icon = [self generateLiveContainerWrappedIconWithStyle:style];
     
@@ -262,7 +294,7 @@
         @"Label": self.displayName,
         @"PayloadDescription": [NSString stringWithFormat:@"Web Clip for launching %@ (%@) in LiveContainer", self.displayName, self.bundlePath.lastPathComponent],
         @"PayloadDisplayName": self.displayName,
-        @"PayloadIdentifier": self.bundleIdentifier,
+        @"PayloadIdentifier": [payloadId stringByAppendingString:@".clip"],
         @"PayloadType": @"com.apple.webClip.managed",
         @"PayloadUUID": NSUUID.UUID.UUIDString,
         @"PayloadVersion": @(1),
@@ -277,11 +309,11 @@
         @"PayloadContent": @[payload],
         @"PayloadDescription": payload[@"PayloadDescription"],
         @"PayloadDisplayName": self.displayName,
-        @"PayloadIdentifier": self.bundleIdentifier,
+        @"PayloadIdentifier": payloadId,
         @"PayloadOrganization": @"LiveContainer",
         @"PayloadRemovalDisallowed": @(NO),
         @"PayloadType": @"Configuration",
-        @"PayloadUUID": @"345097fb-d4f7-4a34-ab90-2e3f1ad62eed",
+        @"PayloadUUID": NSUUID.UUID.UUIDString,
         @"PayloadVersion": @(1),
     };
 }

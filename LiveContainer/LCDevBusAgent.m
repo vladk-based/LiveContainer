@@ -1863,7 +1863,10 @@ static BOOL DBWant(NSString *have, id want, BOOL exact) {
 
 @end
 
+static void LCDevExitGestureStart(NSString *role);
+
 void LCDevBusStart(NSString *role, NSString *app) {
+    LCDevExitGestureStart(role);
     LCDevBusAgent *a = LCDevBusAgent.shared;
     [a startWithRole:role app:app];
 }
@@ -1894,3 +1897,4 @@ void LCDevBusSetStatus(NSString *key, id value) {
 #include "LCDevBusExtSys.m"
 #include "LCDevBusExtBLE.m"
 #include "LCDevBusExtFLEX.m"
+#include "LCDevExitGesture.m"

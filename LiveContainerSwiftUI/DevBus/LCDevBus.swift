@@ -26,7 +26,10 @@ final class LCDevBus: NSObject {
         }
         NotificationCenter.default.post(name: Notification.Name("LCDevBusRegister"), object: nil,
                                         userInfo: ["ops": ["apps", "install", "launch", "url", "window"], "handler": handler])
+        refreshGuestIcons()  // the baseline to compare against
         emitApps()
+        NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil,
+                                               queue: .main) { [weak self] _ in self?.refreshGuestIcons() }
         appsSink = DataManager.shared.model.$apps
             .dropFirst()
             .debounce(for: .milliseconds(600), scheduler: DispatchQueue.main)
@@ -38,6 +41,28 @@ final class LCDevBus: NSObject {
         writeShareCatalog()
         NotificationCenter.default.post(name: Notification.Name("LCDevBusEmit"), object: nil,
                                         userInfo: ["ev": "apps", "apps": appList()])
+    }
+
+    private var iconStamp: String?
+
+    /// Guests may write their own icon (LC_GUEST_ICON_PATH); show a changed one in the list, dock and share menu.
+    func refreshGuestIcons() {
+        guard let dir = LCSharedUtils.appGroupPath()?.appendingPathComponent("LiveContainer/GuestIcons") else { return }
+        let fm = FileManager.default
+        let stamp = ((try? fm.contentsOfDirectory(atPath: dir.path)) ?? []).sorted().map { name -> String in
+            let date = (try? fm.attributesOfItem(atPath: dir.appendingPathComponent(name).path))?[.modificationDate] as? Date
+            return "\(name):\(date?.timeIntervalSince1970 ?? 0)"
+        }.joined(separator: "|")
+        let previous = iconStamp
+        iconStamp = stamp
+        guard previous != nil, previous != stamp else { return }
+        let m = DataManager.shared.model
+        (m.apps + m.hiddenApps).forEach { $0.objectWillChange.send() }
+        if #available(iOS 16.0, *) {
+            IconCacheManager.shared.clearCache()
+            MultitaskDockManager.shared.iconRevision += 1
+        }
+        emitApps()
     }
 
     private func appList() -> [[String: String]] {
@@ -69,6 +94,10 @@ final class LCDevBus: NSObject {
                 guard fm.fileExists(atPath: source.path) else { continue }
                 try? fm.removeItem(at: icon)
                 try? fm.copyItem(at: source, to: icon)
+            }
+            if let custom = info.guestIconPath() {
+                try? fm.removeItem(at: icon)
+                try? fm.copyItem(atPath: custom, toPath: icon.path)
             }
             entries.append(["path": path, "name": info.displayName() ?? path, "bundle": info.bundleIdentifier() ?? "",
                             "locked": info.isLocked, "types": types,
@@ -102,6 +131,7 @@ final class LCDevBus: NSObject {
             let f = vc.view.frame
             return ["app": vc.appSceneVC.bundleId ?? "", "container": vc.appSceneVC.dataUUID ?? "",
                     "maximized": vc.isMaximized, "minimized": vc.view.isHidden,
+                    "exitGesture": vc.exitGestureReady, "dockHidden": MultitaskDockManager.shared.overlayHidden,
                     "frame": [f.origin.x, f.origin.y, f.width, f.height]]
         }
         let action = d["action"] as? String ?? "list"

@@ -135,6 +135,14 @@ class AppInfoProvider {
     @Published @objc var isCollapsed: Bool = false
     @Published var isDockHidden: Bool = false
     @Published var settingsChanged: Bool = false
+    // collapsed, but no guest window is on screen: show the app icons so going back is one tap
+    @Published var showsAppsWhileCollapsed: Bool = false
+    @Published var iconRevision: Int = 0
+    var drawsCollapsed: Bool { isCollapsed && !showsAppsWhileCollapsed }
+    /// Setting "Hide dock over full-screen apps": on by default in LC Dev only.
+    var hidesDockOverFullscreen: Bool {
+        UserDefaults.standard.object(forKey: "LCHideDockOverFullscreen") as? Bool ?? (LCUtils.appUrlScheme() == "lcdev")
+    }
 
     @objc public var windowHostingView = VirtualWindowsHostView()
     internal var hostingController: UIHostingController<AnyView>?
@@ -286,6 +294,8 @@ class AppInfoProvider {
     
     override init() {
         super.init()
+        // start in real full screen (no title bar) when apps launch maximized and the dock is to be hidden over them
+        isCollapsed = hidesDockOverFullscreen && UserDefaults.standard.bool(forKey: "LCLaunchMultitaskMaximized")
         keyWindow!.rootViewController!.view.subviews.first!.addSubview(self.windowHostingView)
         setupDockView()
         NotificationCenter.default.addObserver(
@@ -362,7 +372,7 @@ class AppInfoProvider {
     // MARK: - Frame Calculation Helpers
 
     private func calculateTargetDockHeight(forWidth width: CGFloat) -> CGFloat {
-        if isCollapsed {
+        if drawsCollapsed {
             let collapsedHeight = collapsedDockHeight(for: width)
             return max(Constants.minCollapsedHeight, collapsedHeight)
         } else {
@@ -427,6 +437,34 @@ class AppInfoProvider {
         }
     }
     
+    /// The dock goes away completely over a maximized, collapsed guest that has its exit gesture; in every other
+    /// case (including a guest that never reported it, crashed or hangs) it stays.
+    @objc public func refreshOverlay() {
+        DispatchQueue.main.async {
+            let top = self.windowHostingView.subviews.last { !$0.isHidden }
+            let vc = top?._viewDelegate() as? DecoratedAppSceneViewController
+            let fullScreen = self.hidesDockOverFullscreen && self.isCollapsed
+            self.hostingController?.view.isHidden = fullScreen && vc?.isMaximized == true && vc?.exitGestureReady == true
+            let showsApps = fullScreen && top == nil
+            if showsApps != self.showsAppsWhileCollapsed {
+                self.showsAppsWhileCollapsed = showsApps
+                self.updateDockFrame()
+            }
+            LCDevBus.shared.refreshGuestIcons()
+        }
+    }
+
+    /// Exit gesture of a guest. Over a maximized one, everything goes, so that LC's own UI is what is left.
+    @objc(exitToLauncherFrom:) public func exitToLauncher(from vc: DecoratedAppSceneViewController) {
+        if vc.isMaximized {
+            minimizeAllWindows()
+        } else {
+            vc.minimizeWindow()
+        }
+    }
+
+    var overlayHidden: Bool { hostingController?.view.isHidden ?? false }
+
     @objc public func addRunningApp(_ appName: String, appUUID: String, view: UIView?) {
         let appInfo = AppInfoProvider.shared.findAppInfo(appName: appName, dataUUID: appUUID)
         addRunningAppWithInfo(appInfo, appUUID: appUUID, view: view)
@@ -443,6 +481,7 @@ class AppInfoProvider {
             } else if self.isVisible {
                 self.updateDockFrame()
             }
+            self.refreshOverlay()
         }
     }
     
@@ -597,6 +636,7 @@ class AppInfoProvider {
             if let targetView = findMultitaskView(in: window, withUUID: uuid) {
                 passURLSchemeToView(targetView)
                 animateViewAppearance(targetView, from: center, in: window)
+                refreshOverlay()
                 return true
             }
         }
@@ -713,6 +753,7 @@ class AppInfoProvider {
             } else if self.isVisible {
                 self.updateDockFrame()
             }
+            self.refreshOverlay()
         }
     }
     
@@ -744,6 +785,7 @@ class AppInfoProvider {
                 vc.updateVerticalConstraints()
             }
         }
+        refreshOverlay()
     }
     
     // Toggle dock hide/show state
@@ -828,7 +870,7 @@ public struct MultitaskDockSwiftView: View {
     public var body: some View {
         GeometryReader { g in
             VStack(spacing: 8) {
-                if dockManager.isCollapsed {
+                if dockManager.drawsCollapsed {
                     CollapsedDockView(isHidden: dockManager.isDockHidden)
                         .onTapGesture {
                             dockManager.toggleDockCollapse()
@@ -847,6 +889,7 @@ public struct MultitaskDockSwiftView: View {
                         
                         ForEach(dockManager.apps) { app in
                             AppIconView(app: app)
+                                .id("\(app.appUUID)-\(dockManager.iconRevision)")
                         }
                     }
                 }
@@ -1030,7 +1073,8 @@ struct CollapseButtonView: View {
                 .fill(Color.gray.opacity(0.8))
                 .frame(width: dockManager.adaptiveIconSize, height: dockManager.adaptiveIconSize)
             
-            Image(systemName: "chevron.down")
+            // collapsed already (LC UI after leaving a full-screen app): this brings the window title bar back
+            Image(systemName: dockManager.showsAppsWhileCollapsed ? "macwindow" : "chevron.down")
                 .foregroundColor(.white)
                 .font(.system(size: dockManager.adaptiveIconSize * 0.4, weight: .semibold))
         }

@@ -20,6 +20,8 @@ struct LCMultitaskSettingView: View {
     @AppStorage("LCHideCollapsedDock", store: LCUtils.appGroupUserDefault) var hideCollapsedDock: Bool = false
     @AppStorage("LCRedirectURLToHost", store: LCUtils.appGroupUserDefault) var redirectURLToHost = false
     
+    @AppStorage("LCHideDockOverFullscreen") var hideDockOverFullscreen = LCUtils.appUrlScheme() == "lcdev"
+    
     var body: some View {
         List {
             Section {
@@ -62,6 +64,24 @@ struct LCMultitaskSettingView: View {
                         Text("lc.settings.redirectURLToHost".loc)
                     }
 
+                }
+            }
+            
+            if #available(iOS 16.0, *), multitaskMode == .virtualWindow {
+                Section {
+                    Toggle(isOn: $hideDockOverFullscreen) {
+                        Text("Hide dock over full-screen apps")
+                    }
+                    .onChange(of: hideDockOverFullscreen) { hide in
+                        let dock = MultitaskDockManager.shared
+                        if hide && launchMultitaskMaximized && !dock.isCollapsed {
+                            dock.toggleDockCollapse()
+                        } else {
+                            dock.refreshOverlay()
+                        }
+                    }
+                } footer: {
+                    Text("Leave a full-screen app with a three-finger pinch-in or a three-finger triple tap.")
                 }
             }
             
