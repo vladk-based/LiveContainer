@@ -855,6 +855,9 @@ static NSArray *DBExtNames(void) {
                                 @"name": [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleDisplayName"] ?: [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleName"] ?: @"",
                                 @"scheme": NSUserDefaults.lcAppUrlScheme ?: @"", @"ops": [self opList],
                                 @"keepalive": @(_keepalive), @"status": [self status]} mutableCopy];
+    // Commit this LC Dev was built from (stamped by the "Dev build" workflow); tells the PC whether an update really landed.
+    NSString *build = [NSUserDefaults.lcMainBundle objectForInfoDictionaryKey:@"LCDevBuild"];
+    if (build) h[@"build"] = build;
     if (_app) h[@"app"] = _app;
     if (_lastApps) h[@"apps"] = _lastApps;
     NSArray *crashes = [self takeCrashReports];

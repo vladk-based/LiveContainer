@@ -42,6 +42,7 @@ jobs:
       - name: IPA
         run: |
           mv archive.xcarchive/Products/Applications Payload
+          /usr/libexec/PlistBuddy -c "Add :LCDevBuild string ${GITHUB_SHA::7}" Payload/LiveContainer.app/Info.plist
           mkdir tmp
           mv Payload/LiveContainer.app/Frameworks/SideStoreSupport.framework tmp/
           cp -R flexbuild/Release-iphoneos/FLEX.framework Payload/LiveContainer.app/Frameworks/
