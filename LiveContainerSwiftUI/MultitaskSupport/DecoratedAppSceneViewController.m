@@ -7,6 +7,9 @@
 #import "VirtualWindowsHostView.h"
 #import "../../LiveContainer/Localization.h"
 #import "utils.h"
+#import "../../LiveContainer/LCSharedUtils.h"
+#import "../../LiveContainer/LCDevExitGesture.h"
+#import <notify.h>
 
 @interface DecoratedAppSceneViewController()
 @property(nonatomic) NSArray* activatedVerticalConstraints;
@@ -15,6 +18,11 @@
 @property(nonatomic) CGRect originalFrame;
 @property(nonatomic) UIBarButtonItem *maximizeButton;
 @property(nonatomic) bool isAppTerminationRequested;
+@property(nonatomic) BOOL exitGestureReady;
+@property(nonatomic) NSTimer *exitGestureTimer;
+@property(nonatomic) int exitGestureMissed;
+@property(nonatomic) int exitPongToken;
+@property(nonatomic) int exitRequestToken;
 @end
 
 @implementation DecoratedAppSceneViewController
@@ -239,6 +247,58 @@
     }];
 }
 
+// The way out of a full-screen guest is a gesture recognized inside the guest (LCDevExitGesture.m). The dock is only
+// hidden while the guest keeps answering that the gesture is installed and its main thread is alive.
+- (void)watchExitGesture {
+    NSString *group = LCSharedUtils.appGroupID;
+    __weak typeof(self) weakSelf = self;
+    int token;
+    if(notify_register_dispatch(LCDevExitName(group, self.pid, @"pong"), &token, dispatch_get_main_queue(), ^(int t) {
+        weakSelf.exitGestureMissed = 0;
+        if(weakSelf && !weakSelf.exitGestureReady) {
+            weakSelf.exitGestureReady = YES;
+            [MultitaskDockManager.shared refreshOverlay];
+        }
+    }) != NOTIFY_STATUS_OK) return;
+    self.exitPongToken = token;
+    if(notify_register_dispatch(LCDevExitName(group, self.pid, @"exit"), &token, dispatch_get_main_queue(), ^(int t) {
+        if(weakSelf && !weakSelf.view.hidden) {
+            [MultitaskDockManager.shared exitToLauncherFrom:weakSelf];
+        }
+    }) != NOTIFY_STATUS_OK) {
+        notify_cancel(self.exitPongToken);
+        return;
+    }
+    self.exitRequestToken = token;
+    int pid = self.pid;
+    self.exitGestureTimer = [NSTimer scheduledTimerWithTimeInterval:2 repeats:YES block:^(NSTimer *timer) {
+        if(!weakSelf) {
+            [timer invalidate];
+        } else if(UIApp.applicationState == UIApplicationStateActive) {
+            if(weakSelf.exitGestureReady && weakSelf.exitGestureMissed >= 3) {
+                weakSelf.exitGestureReady = NO;
+            }
+            weakSelf.exitGestureMissed++;
+            notify_post(LCDevExitName(group, pid, @"ping"));
+            [MultitaskDockManager.shared refreshOverlay];
+        }
+    }];
+    notify_post(LCDevExitName(group, pid, @"ping"));
+}
+
+- (void)unwatchExitGesture {
+    self.exitGestureReady = NO;
+    if(!self.exitGestureTimer) return;
+    [self.exitGestureTimer invalidate];
+    self.exitGestureTimer = nil;
+    notify_cancel(self.exitPongToken);
+    notify_cancel(self.exitRequestToken);
+}
+
+- (void)dealloc {
+    [self unwatchExitGesture];
+}
+
 - (void)closeWindow {
     _isAppTerminationRequested = true;
     if([_appSceneVC isAppRunning]) {
@@ -258,6 +318,7 @@
         self.view.hidden = YES;
         self.view.transform = CGAffineTransformIdentity;
         [self.view.superview sendSubviewToBack:self.view];
+        [MultitaskDockManager.shared refreshOverlay];
     }];
 }
 
@@ -266,6 +327,7 @@
         self.view.alpha = 0;
     } completion:^(BOOL finished) {
         self.view.hidden = YES;
+        [MultitaskDockManager.shared refreshOverlay];
     }];
 }
 
@@ -273,7 +335,9 @@
     [UIView animateWithDuration:0.3 delay:0 options:UIViewAnimationOptionCurveEaseInOut animations:^{
         self.view.hidden = NO;
         self.view.alpha = 1;
-    } completion:nil];
+    } completion:^(BOOL finished) {
+        [MultitaskDockManager.shared refreshOverlay];
+    }];
 }
 
 - (void)maximizeWindow {
@@ -296,6 +360,7 @@
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
             self.isMaximized = NO;
+            [MultitaskDockManager.shared refreshOverlay];
             UIImage *maximizeImage = [UIImage systemImageNamed:@"arrow.up.left.and.arrow.down.right.circle"];
             UIImageConfiguration *maximizeConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [maximizeImage imageWithConfiguration:maximizeConfig];
@@ -316,6 +381,7 @@
             
             [self.view layoutIfNeeded];
         } completion:^(BOOL finished) {
+            [MultitaskDockManager.shared refreshOverlay];
             UIImage *restoreImage = [UIImage systemImageNamed:@"arrow.down.right.and.arrow.up.left.circle"];
             UIImageConfiguration *restoreConfig = [UIImageSymbolConfiguration configurationWithPointSize:16.0 weight:UIImageSymbolWeightMedium];
             self.maximizeButton.image = [restoreImage imageWithConfiguration:restoreConfig];
@@ -324,6 +390,8 @@
 }
 
 - (void)appSceneVCAppDidExit:(AppSceneViewController*)vc {
+    [self unwatchExitGesture];  // no gesture any more (also for the "app terminated" screen): bring the dock back
+    [MultitaskDockManager.shared refreshOverlay];
     BOOL skipTerminationScreen = [NSUserDefaults.lcSharedDefaults boolForKey:@"LCSkipTerminatedScreen"];
     BOOL isManual = _isAppTerminationRequested;
     if(isManual || skipTerminationScreen) {
@@ -364,6 +432,7 @@
             [self presentViewController:alert animated:YES completion:nil];
         } else {
             self.pid = vc.pid;
+            [self watchExitGesture];
             [self updateOriginalFrame];
             if (self.pidAvailableHandler) {
                 self.pidAvailableHandler(@(self.pid), nil);

@@ -80,6 +80,12 @@ struct LaunchAppIntent: AppIntent {
     }
     
     func perform() async throws -> some IntentResult {
+        // LC Dev: hand its own URL to it as it is (the direct launch below only knows the LiveContainer installs)
+        if launchURL.scheme?.lowercased() == "lcdev" {
+            try await openURL(launchOptions: ["url": launchURL])
+            return .result()
+        }
+        
         // sanitize url
         let normalizedLaunchScheme = launchURL.scheme?.lowercased()
         var isLiveContainerURL = normalizedLaunchScheme == "livecontainer"

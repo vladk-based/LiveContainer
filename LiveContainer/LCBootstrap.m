@@ -469,6 +469,13 @@ static NSString* invokeAppMain(NSString *selectedApp, NSString *selectedContaine
         
     }
 
+    // a guest may write its own icon here; LC Dev then shows that instead of the bundle icon
+    if(lcAppGroupPath) {
+        NSString* iconDir = [lcAppGroupPath stringByAppendingPathComponent:@"LiveContainer/GuestIcons"];
+        [fm createDirectoryAtPath:iconDir withIntermediateDirectories:YES attributes:nil error:nil];
+        setenv("LC_GUEST_ICON_PATH", [NSString stringWithFormat:@"%@/%@.png", iconDir, lcGuestAppId].fileSystemRepresentation, 1);
+    }
+
     // Overwrite home and tmp path
     NSString *newHomePath = nil;
     NSArray<NSDictionary*>* containers = guestAppInfo[@"LCContainers"];

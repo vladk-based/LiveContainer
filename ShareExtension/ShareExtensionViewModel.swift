@@ -466,7 +466,7 @@ final class ShareExtensionViewModel: ObservableObject {
 
         do {
             try storeBookmark(for: fileURL)
-            guard var components = URLComponents(string: "livecontainer://install") else {
+            guard var components = URLComponents(string: "\(LCDevShare.scheme)://install") else {
                 throw ShareExtensionError("Unable to build install URL.")
             }
             components.queryItems = [
@@ -502,14 +502,14 @@ final class ShareExtensionViewModel: ObservableObject {
     private func launchBuiltInSideStore(context: NSExtensionContext?) throws {
         let launchURLString = try preparePayloadForLaunch()
 
-        sharedDefaults?.set("livecontainer", forKey: "LCLaunchExtensionScheme")
+        sharedDefaults?.set(LCDevShare.scheme, forKey: "LCLaunchExtensionScheme")
         sharedDefaults?.set("builtinSideStore", forKey: "LCLaunchExtensionBundleID")
         if let launchURLString {
             sharedDefaults?.set(launchURLString, forKey: "LCLaunchExtensionLaunchURL")
         }
         sharedDefaults?.set(Date(), forKey: "LCLaunchExtensionLaunchDate")
 
-        guard var components = URLComponents(string: "livecontainer://livecontainer-launch") else {
+        guard var components = URLComponents(string: "\(LCDevShare.scheme)://livecontainer-launch") else {
             throw ShareExtensionError("Unable to build SideStore launch URL.")
         }
         var queryItems = [

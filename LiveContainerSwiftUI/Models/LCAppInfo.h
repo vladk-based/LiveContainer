@@ -63,6 +63,9 @@ typedef NS_ENUM(NSInteger, MultitaskSpecified){
 - (void)clearIconCache;
 - (NSString*)displayName;
 - (NSString*)bundlePath;
+// PNG the guest wrote to LC_GUEST_ICON_PATH, or nil; used instead of the bundle icon
+- (NSString*)guestIconPath;
+- (NSString*)launchURLWithContainerId:(NSString*)containerId;
 - (NSString*)bundleIdentifier;
 - (NSString*)version;
 - (NSMutableArray<NSString *>*)urlSchemes;

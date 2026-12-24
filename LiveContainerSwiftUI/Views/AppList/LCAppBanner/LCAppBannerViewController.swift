@@ -292,15 +292,7 @@ final class LCAppBannerViewController: UIViewController, UIContextMenuInteractio
 
 
     private func copyLaunchUrl() {
-        guard let relativeBundlePath = configuration.model.appInfo.relativeBundlePath else {
-            return
-        }
-
-        if let folderName = configuration.model.uiSelectedContainer?.folderName {
-            UIPasteboard.general.string = "livecontainer://livecontainer-launch?bundle-name=\(relativeBundlePath)&container-folder-name=\(folderName)"
-        } else {
-            UIPasteboard.general.string = "livecontainer://livecontainer-launch?bundle-name=\(relativeBundlePath)"
-        }
+        UIPasteboard.general.string = configuration.model.appInfo.launchURL(withContainerId: configuration.model.uiSelectedContainer?.folderName)
     }
 
     private func createAppClip() async {
