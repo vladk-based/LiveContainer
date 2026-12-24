@@ -98,7 +98,7 @@ static const CGFloat LCExitCommitScale = 0.6;   // released below this: leave th
     BOOL _multitask;    // hosted in an LC Dev window; otherwise a classic guest that owns the app process
     BOOL _leaving;
     int _pingToken;
-    NSMapTable<UIWindow *, NSArray *> *_shrunk;  // window -> original transform, corner radius, clipping
+    NSMapTable<UIWindow *, NSArray *> *_shrunk;  // window -> original transform, corner radius, clipping, fills the scene
 }
 
 + (instancetype)shared {
@@ -187,7 +187,8 @@ static BOOL LCExitSkipsWindow(UIWindow *w) {
         if (w.hidden || LCExitSkipsWindow(w)) continue;
         NSArray *was = [_shrunk objectForKey:w];
         if (!was) {
-            was = @[[NSValue valueWithCGAffineTransform:w.transform], @(w.layer.cornerRadius), @(w.layer.masksToBounds)];
+            was = @[[NSValue valueWithCGAffineTransform:w.transform], @(w.layer.cornerRadius), @(w.layer.masksToBounds),
+                    @(CGRectEqualToRect(w.frame, w.windowScene.coordinateSpace.bounds))];
             [_shrunk setObject:was forKey:w];
         }
         w.layer.cornerRadius = 40;
@@ -201,6 +202,8 @@ static BOOL LCExitSkipsWindow(UIWindow *w) {
         for (UIWindow *w in self->_shrunk.keyEnumerator.allObjects) {
             NSArray *was = [self->_shrunk objectForKey:w];
             w.transform = [was[0] CGAffineTransformValue];
+            // hiding the scene lays its windows out again, by frame: a scaled-down one comes out with huge bounds
+            if (w.windowScene && [was[3] boolValue]) w.frame = w.windowScene.coordinateSpace.bounds;
             w.layer.cornerRadius = [was[1] doubleValue];
             w.layer.masksToBounds = [was[2] boolValue];
         }
