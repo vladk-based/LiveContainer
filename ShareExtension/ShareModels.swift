@@ -146,8 +146,17 @@ enum LCDevShare {
         return first
     }
 
+    /// The document's name. Without a suggested one, iOS would call every copy "JPEG image": the name is then in the file URL.
+    private static func name(of provider: NSItemProvider) async -> String? {
+        if let name = provider.suggestedName { return name }
+        guard provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier),
+              let item = try? await provider.loadItem(forTypeIdentifier: UTType.fileURL.identifier) else { return nil }
+        let url = (item as? URL) ?? (item as? Data).flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+        return url?.lastPathComponent
+    }
+
     private static func copy(_ provider: NSItemProvider, type: String, into folder: URL) async throws -> URL {
-        let suggested = provider.suggestedName
+        let suggested = await name(of: provider)
         return try await withCheckedThrowingContinuation { continuation in
             _ = provider.loadFileRepresentation(forTypeIdentifier: type) { url, error in
                 do {
