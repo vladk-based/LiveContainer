@@ -36,6 +36,8 @@ final class ShareExtensionViewModel: ObservableObject {
 
     func loadPayload(from context: NSExtensionContext?) {
         if let context {
+            // iOS hands the same request over twice (viewDidLoad and beginRequest): copy the files once
+            if context === currentContext { return }
             currentContext = context
         }
         Task {
